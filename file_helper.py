@@ -21,7 +21,7 @@ import sys
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from xml.sax.saxutils import escape
 
 from config_manager import ConfigConflictError, load_user_config, merge_user_config
@@ -38,6 +38,8 @@ RUN_LOG_TMP_NAME = "organizer_run_log.json.tmp"
 HISTORY_SCHEMA_VERSION = 1
 MAX_APPLY_RUNS = 100
 REPORT_NAME = "整理报告.xlsx"
+PROGRESS_ENV_NAME = "FILE_ORGANIZER_PROGRESS"
+PROGRESS_LINE_PREFIX = "@@FILE_ORGANIZER_PROGRESS@@ "
 UNDOABLE_RUN_STATUSES = {"success", "partial"}
 WINDOWS_ILLEGAL_CHARS = r'\/:*?"<>|'
 SYSTEM_FOLDER_NAMES = {"__pycache__", ".git", ".hg", ".svn", ".venv", "venv", "env"}
@@ -128,6 +130,43 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 
 class ConfigError(Exception):
     """Configuration is invalid."""
+
+
+ProgressCallback = Callable[[Dict[str, object]], None]
+
+
+def emit_progress(
+    callback: Optional[ProgressCallback],
+    phase: str,
+    *,
+    current: Optional[int] = None,
+    total: Optional[int] = None,
+    message: str = "",
+    status: str = "running",
+) -> None:
+    if callback is None:
+        return
+    event: Dict[str, object] = {
+        "phase": phase,
+        "message": message,
+        "status": status,
+    }
+    if current is not None:
+        event["current"] = max(0, int(current))
+    if total is not None:
+        event["total"] = max(0, int(total))
+    callback(event)
+
+
+def cli_progress_callback() -> Optional[ProgressCallback]:
+    if os.environ.get(PROGRESS_ENV_NAME, "").strip().casefold() != "jsonl":
+        return None
+
+    def write_event(event: Dict[str, object]) -> None:
+        payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+        print(f"{PROGRESS_LINE_PREFIX}{payload}", flush=True)
+
+    return write_event
 
 
 class RunLogWriteError(RuntimeError):
@@ -1579,12 +1618,38 @@ def build_merge_groups(items: List[WorkItem], config: Dict[str, Any], root: Path
     return sorted(groups, key=lambda group: min(item.sequence_number or 999999 for item in group.items))
 
 
-def build_plan(root: Path, config: Dict[str, Any], mode: str, log_path: Path, archive_enabled: bool = False) -> Tuple[List[WorkItem], List[PlanGroup]]:
+def build_plan(
+    root: Path,
+    config: Dict[str, Any],
+    mode: str,
+    log_path: Path,
+    archive_enabled: bool = False,
+    progress_callback: Optional[ProgressCallback] = None,
+) -> Tuple[List[WorkItem], List[PlanGroup]]:
     log_dry_run = mode == "dry-run"
     winrar = find_winrar()
     unrar = find_unrar()
     items: List[WorkItem] = []
-    for archive in list_root_archives(root):
+    root_archives = list_root_archives(root)
+    root_folders = existing_root_folders(root, config)
+    scan_total = len(root_archives) * 2 + len(root_folders)
+    scan_current = 0
+    emit_progress(
+        progress_callback,
+        "scan",
+        current=0,
+        total=scan_total,
+        message=f"发现 {len(root_archives) + len(root_folders)} 个顶层项目",
+    )
+    for archive in root_archives:
+        scan_current += 1
+        emit_progress(
+            progress_callback,
+            "scan",
+            current=scan_current,
+            total=scan_total,
+            message=f"正在读取压缩包：{archive.name}",
+        )
         tool, error = choose_archive_tool(archive, winrar, unrar)
         temp = WorkItem("archive", archive.stem, root / archive.stem, root, archive_path=archive)
         if not tool:
@@ -1620,8 +1685,16 @@ def build_plan(root: Path, config: Dict[str, Any], mode: str, log_path: Path, ar
         if log_dry_run:
             log_item(log_path, mode, "plan_extract", item, status="success" if not item.skip_reason else "skipped", error_message=item.skip_reason, source_path=archive, target_path=item.current_path)
 
-    items.extend(existing_root_folders(root, config))
+    items.extend(root_folders)
     for item in items:
+        scan_current += 1
+        emit_progress(
+            progress_callback,
+            "scan",
+            current=scan_current,
+            total=scan_total,
+            message=f"正在识别：{item.original_name}",
+        )
         if not item.skip_reason:
             try:
                 scan_and_detect(item, config)
@@ -1637,6 +1710,13 @@ def build_plan(root: Path, config: Dict[str, Any], mode: str, log_path: Path, ar
             if item.skip_reason:
                 log_item(log_path, mode, "plan_skip", item, status="skipped", error_message=item.skip_reason)
     groups = build_merge_groups(items, config, root)
+    emit_progress(
+        progress_callback,
+        "plan",
+        current=len(groups),
+        total=len(groups),
+        message=f"已生成 {len(groups)} 个整理计划",
+    )
     if log_dry_run:
         for group in groups:
             for item in group.items:
@@ -1846,13 +1926,15 @@ def compress_groups(
     run_log_data: Dict[str, Any],
     run: Dict[str, Any],
     compression_status: Optional[Dict[str, str]] = None,
+    progress_callback: Optional[ProgressCallback] = None,
 ) -> int:
     failed_count = 0
     print("\n开始压缩最终文件夹：")
     if not groups:
         print("- 没有需要压缩的最终文件夹")
         return failed_count
-    for group in groups:
+    emit_progress(progress_callback, "compress", current=0, total=len(groups), message="准备压缩最终文件夹")
+    for index, group in enumerate(groups):
         key = absolute_text(group.target_path)
         zip_path = zip_path_for_folder(group.target_path)
         if not group.target_path.exists() or not group.target_path.is_dir():
@@ -1860,12 +1942,14 @@ def compress_groups(
             if compression_status is not None:
                 compression_status[key] = "未压缩：最终文件夹不存在"
             print(f"跳过压缩：最终文件夹不存在 -> {group.target_path}")
+            emit_progress(progress_callback, "compress", current=index + 1, total=len(groups), message=group.final_name)
             continue
         if zip_path.exists():
             log_group_zip(log_path, "apply", "zip", group, status="skipped", error_message="同名 zip 已存在，未覆盖。")
             if compression_status is not None:
                 compression_status[key] = "压缩包冲突"
             print(f"跳过压缩：同名 zip 已存在 -> {zip_path}")
+            emit_progress(progress_callback, "compress", current=index + 1, total=len(groups), message=group.final_name)
             continue
         try:
             add_folder_to_zip(group.target_path, zip_path)
@@ -1896,6 +1980,7 @@ def compress_groups(
                 compression_status[key] = f"压缩失败：{exc}"
             print(f"错误：{group.final_name} 压缩失败，已跳过。原因：{exc}")
             failed_count += 1
+        emit_progress(progress_callback, "compress", current=index + 1, total=len(groups), message=group.final_name)
     return failed_count
 
 
@@ -1905,9 +1990,11 @@ def apply_plan(
     run_log_path: Path,
     run_log_data: Dict[str, Any],
     run: Dict[str, Any],
+    progress_callback: Optional[ProgressCallback] = None,
 ) -> Tuple[List[PlanGroup], int]:
     completed_groups: List[PlanGroup] = []
     failed_count = 0
+    emit_progress(progress_callback, "apply", current=0, total=len(groups), message="准备执行整理计划")
     for index, group in enumerate(groups):
         result_id = history_result_id(index)
         try:
@@ -2026,6 +2113,14 @@ def apply_plan(
                 log_item(log_path, "apply", "skip", item, group=group, status="failed", error_message=reason)
             update_history_result(run_log_path, run_log_data, run, result_id, "failed", reason)
             print(f"错误：{group.final_name} 执行失败，已跳过。原因：{reason}")
+        finally:
+            emit_progress(
+                progress_callback,
+                "apply",
+                current=index + 1,
+                total=len(groups),
+                message=group.final_name,
+            )
     return completed_groups, failed_count
 
 
@@ -2134,7 +2229,13 @@ def undo_created_dir(target_after: Path, log_path: Path) -> Tuple[int, int]:
     return 0, 1
 
 
-def undo_last(root: Path, log_path: Path, run_log_path: Path, confirmed: bool = False) -> int:
+def undo_last(
+    root: Path,
+    log_path: Path,
+    run_log_path: Path,
+    confirmed: bool = False,
+    progress_callback: Optional[ProgressCallback] = None,
+) -> int:
     try:
         data = load_run_log(run_log_path)
     except Exception as exc:
@@ -2142,12 +2243,14 @@ def undo_last(root: Path, log_path: Path, run_log_path: Path, confirmed: bool = 
         log_undo(log_path, "undo_error", status="failed", error_message=message)
         print(f"错误：{message}")
         print("未执行任何撤销移动。")
+        emit_progress(progress_callback, "complete", message=message, status="failed")
         return 1
 
     run = find_last_undoable_run(data, root)
     if run is None:
         log_undo(log_path, "undo_skip", status="skipped", error_message="没有找到可撤销的最近一次 apply run。")
         print("没有找到可撤销的最近一次 apply run。")
+        emit_progress(progress_callback, "complete", current=0, total=0, message="没有可撤销的整理记录", status="success")
         return 0
 
     print_undo_plan(run, log_path)
@@ -2159,12 +2262,15 @@ def undo_last(root: Path, log_path: Path, run_log_path: Path, confirmed: bool = 
         if answer != "YES":
             log_undo(log_path, "undo_skip", status="cancelled", error_message="用户未输入 YES，取消撤销。")
             print("已取消：未输入大写 YES，没有执行任何撤销。")
+            emit_progress(progress_callback, "complete", message="用户取消撤销", status="cancelled")
             return 0
         log_confirmation(log_path, "undo-last", "cli_yes")
 
     success_count = 0
     issue_count = 0
-    for operation in reversed(run.get("operations", [])):
+    operations = list(reversed(run.get("operations", [])))
+    emit_progress(progress_callback, "undo", current=0, total=len(operations), message="准备撤销已记录操作")
+    for index, operation in enumerate(operations):
         action = operation.get("action", "")
         target_after = Path(operation["target_after"]) if operation.get("target_after") else None
         source_before = Path(operation["source_before"]) if operation.get("source_before") else None
@@ -2185,6 +2291,13 @@ def undo_last(root: Path, log_path: Path, run_log_path: Path, confirmed: bool = 
             message = f"未知或不完整操作，跳过：{action}"
             log_undo(log_path, "undo_skip", status="skipped", error_message=message, source_path=target_after, target_path=source_before)
             print(f"跳过：{message}")
+        emit_progress(
+            progress_callback,
+            "undo",
+            current=index + 1,
+            total=len(operations),
+            message=action or "未知操作",
+        )
 
     if issue_count == 0:
         undo_status = "success"
@@ -2198,8 +2311,17 @@ def undo_last(root: Path, log_path: Path, run_log_path: Path, confirmed: bool = 
         message = f"无法保存 undo 最终状态：{exc}"
         log_undo(log_path, "undo_error", status="failed", error_message=message)
         print(f"错误：{message}")
+        emit_progress(progress_callback, "complete", message=message, status="failed")
         return 1
     print(f"undo-last 完成，状态：{undo_status}。日志已写入：{log_path}")
+    emit_progress(
+        progress_callback,
+        "complete",
+        current=len(operations),
+        total=len(operations),
+        message=f"撤销完成：{undo_status}",
+        status=undo_status,
+    )
     return 0
 
 
@@ -2223,50 +2345,82 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if argv and argv[0] == "test-name":
         return command_test_name(argv[1:])
     args = parse_args(argv)
+    progress_callback = cli_progress_callback()
+    emit_progress(progress_callback, "validate", message="正在验证路径、模式与配置")
     root = Path(args.root).expanduser().resolve()
     config_path = Path(args.config).expanduser().resolve()
     mode_count = sum(1 for enabled in (args.dry_run, args.apply, args.undo_last) if enabled)
     if mode_count > 1:
         print("错误：--dry-run、--apply 和 --undo-last 不能同时使用。")
+        emit_progress(progress_callback, "complete", message="运行模式冲突", status="failed")
         return 2
     if args.archive and args.undo_last:
         print("错误：--undo-last 模式不支持 --archive")
+        emit_progress(progress_callback, "complete", message="撤销模式不支持压缩", status="failed")
         return 2
     if args.archive and not args.apply:
         print("错误：--archive 只在 --apply 模式下生效")
+        emit_progress(progress_callback, "complete", message="压缩只在 apply 模式生效", status="failed")
         return 2
     if args.yes and args.dry_run:
         print("错误：--yes 不能用于 --dry-run")
+        emit_progress(progress_callback, "complete", message="dry-run 不接受 --yes", status="failed")
         return 2
     if args.yes and not (args.apply or args.undo_last):
         print("错误：--yes 只能与 --apply 或 --undo-last 一起使用")
+        emit_progress(progress_callback, "complete", message="--yes 缺少 apply 或 undo-last", status="failed")
         return 2
     mode = "undo-last" if args.undo_last else ("apply" if args.apply else "dry-run")
     log_path = root / "rename_log.csv"
     run_log_path = root / RUN_LOG_NAME
     if not root.exists() or not root.is_dir():
         print(f"错误：root 不是有效目录：{root}")
+        emit_progress(progress_callback, "complete", message=f"root 不是有效目录：{root}", status="failed")
         return 2
     if args.undo_last:
-        return undo_last(root, log_path, run_log_path, confirmed=args.yes)
+        return undo_last(
+            root,
+            log_path,
+            run_log_path,
+            confirmed=args.yes,
+            progress_callback=progress_callback,
+        )
     try:
         config = load_config(config_path)
         validate_config(config)
     except Exception as exc:
         write_log(log_path, {"time": now_text(), "mode": mode, "action": "plan_skip" if mode == "dry-run" else "skip", "status": "failed", "error_message": str(exc)})
         print(f"配置错误：{exc}")
+        emit_progress(progress_callback, "complete", message=f"配置错误：{exc}", status="failed")
         return 1
     try:
-        items, groups = build_plan(root, config, mode, log_path, archive_enabled=args.archive)
+        items, groups = build_plan(
+            root,
+            config,
+            mode,
+            log_path,
+            archive_enabled=args.archive,
+            progress_callback=progress_callback,
+        )
         print_plan(root, config, items, groups, mode, archive_enabled=args.archive)
     except Exception as exc:
         write_log(log_path, {"time": now_text(), "mode": mode, "action": "plan_skip" if mode == "dry-run" else "skip", "status": "failed", "error_message": str(exc)})
         print(f"生成计划失败：{exc}")
+        emit_progress(progress_callback, "complete", message=f"生成计划失败：{exc}", status="failed")
         return 1
     if mode == "dry-run":
+        emit_progress(progress_callback, "report", message="正在生成 dry-run 报告")
         safe_write_organize_report(root, items, groups, mode, log_path, archive_enabled=args.archive, config=config)
         print("dry-run 完成：没有解压、移动、重命名、合并或压缩任何文件夹。")
         print(f"日志已写入：{log_path}")
+        emit_progress(
+            progress_callback,
+            "complete",
+            current=len(items),
+            total=len(items),
+            message=f"dry-run 完成，共 {len(items)} 项",
+            status="success",
+        )
         return 0
     if args.yes:
         print("已通过 --yes 确认，开始执行 apply")
@@ -2276,6 +2430,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if answer != "YES":
             write_log(log_path, {"time": now_text(), "mode": "apply", "action": "skip", "status": "cancelled", "error_message": "用户未输入 YES，取消执行。"})
             print("已取消：未输入大写 YES，没有执行任何真实修改。")
+            emit_progress(progress_callback, "complete", message="用户取消执行", status="cancelled")
             return 0
         log_confirmation(log_path, "apply", "cli_yes")
     try:
@@ -2284,12 +2439,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         write_log(log_path, {"time": now_text(), "mode": "apply", "action": "skip", "status": "failed", "error_message": f"无法创建 organizer_run_log.json：{exc}"})
         print(f"错误：无法创建 organizer_run_log.json：{exc}")
         print("未执行任何真实整理。")
+        emit_progress(progress_callback, "complete", message=f"无法创建撤销日志：{exc}", status="failed")
         return 1
     for item in items:
         if item.skip_reason:
             log_item(log_path, "apply", "skip", item, status="skipped", error_message=item.skip_reason)
     try:
-        completed_groups, failed_count = apply_plan(groups, log_path, run_log_path, run_log_data, run)
+        completed_groups, failed_count = apply_plan(
+            groups,
+            log_path,
+            run_log_path,
+            run_log_data,
+            run,
+            progress_callback=progress_callback,
+        )
         compression_status: Dict[str, str] = {}
         if args.archive:
             failed_count += compress_groups(
@@ -2299,6 +2462,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 run_log_data,
                 run,
                 compression_status,
+                progress_callback=progress_callback,
             )
     except RunLogWriteError as exc:
         write_log(
@@ -2313,7 +2477,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         print(f"错误：{exc}")
         print("已停止后续整理，避免产生无法记录撤销信息的操作。")
+        emit_progress(progress_callback, "complete", message=str(exc), status="failed")
         return 1
+    emit_progress(progress_callback, "report", message="正在生成整理报告")
     safe_write_organize_report(
         root,
         items,
@@ -2347,9 +2513,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         print(f"错误：{exc}")
         print("无法保存 apply 最终状态。")
+        emit_progress(progress_callback, "complete", message=str(exc), status="failed")
         return 1
     print(f"apply 完成，状态：{run_status}。日志已写入：{log_path}")
     print(f"可撤销操作日志已写入：{run_log_path}")
+    emit_progress(
+        progress_callback,
+        "complete",
+        current=len(groups),
+        total=len(groups),
+        message=f"整理完成：{run_status}",
+        status=run_status,
+    )
     return 0
 
 

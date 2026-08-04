@@ -17,6 +17,19 @@ from typing import Callable, Literal
 import customtkinter as ctk
 
 
+COLOR_CANVAS = "#F2F0E9"
+COLOR_SURFACE_ALT = "#E9E6DD"
+COLOR_INK = "#202822"
+COLOR_MUTED = "#6B746D"
+COLOR_ACCENT = "#B96848"
+COLOR_ACCENT_SOFT = "#F0DDD3"
+COLOR_SUCCESS = "#3F6952"
+COLOR_SUCCESS_SOFT = "#DFEAE2"
+COLOR_DANGER = "#984D42"
+COLOR_DANGER_SOFT = "#F1DFDB"
+ANIMATION_FRAME_MS = 16
+
+
 PRESERVED_NAMES = {
     "user_config.yaml",
     "launcher_settings.json",
@@ -166,9 +179,11 @@ class UpdaterWindow:
         self.restart = restart
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.active = True
+        self.progress_animation_id: str | None = None
+        self.stage_labels: list[ctk.CTkLabel] = []
         ctk.set_appearance_mode("light")
         self.root.title("正在更新 Windows 文件整理助手")
-        self.root.geometry("480x320")
+        self.root.geometry("540x390")
         self.root.resizable(False, False)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._build_ui()
@@ -176,35 +191,51 @@ class UpdaterWindow:
         threading.Thread(target=self._worker, daemon=True).start()
 
     def _build_ui(self) -> None:
-        container = ctk.CTkFrame(self.root, fg_color="#F5F7FA", corner_radius=0)
+        container = ctk.CTkFrame(self.root, fg_color=COLOR_CANVAS, corner_radius=0)
         container.pack(fill="both", expand=True)
         self.stage_label = ctk.CTkLabel(
             container,
             text="正在等待主程序关闭",
-            text_color="#101820",
+            text_color=COLOR_INK,
             font=ctk.CTkFont(size=22, weight="bold"),
         )
-        self.stage_label.pack(pady=(36, 10))
+        self.stage_label.pack(pady=(30, 10))
         self.description_label = ctk.CTkLabel(
             container,
             text="请勿关闭此窗口或电脑。",
-            text_color="#5F6B76",
+            text_color=COLOR_MUTED,
             font=ctk.CTkFont(size=14),
         )
-        self.description_label.pack(pady=(0, 24))
+        self.description_label.pack(pady=(0, 16))
+        stages = ctk.CTkFrame(container, fg_color="transparent")
+        stages.pack(fill="x", padx=28, pady=(0, 18))
+        for column in range(4):
+            stages.grid_columnconfigure(column, weight=1)
+        for column, title in enumerate(("等待关闭", "备份", "安装", "完成")):
+            label = ctk.CTkLabel(
+                stages,
+                text=f"○  {title}",
+                height=28,
+                corner_radius=8,
+                fg_color=COLOR_SURFACE_ALT,
+                text_color=COLOR_MUTED,
+                font=ctk.CTkFont(size=12, weight="bold"),
+            )
+            label.grid(row=0, column=column, sticky="ew", padx=(0 if column == 0 else 4, 0))
+            self.stage_labels.append(label)
         self.progress_bar = ctk.CTkProgressBar(
             container,
             width=380,
             height=14,
-            progress_color="#F05A28",
-            fg_color="#DDE3E8",
+            progress_color=COLOR_ACCENT,
+            fg_color=COLOR_SURFACE_ALT,
         )
         self.progress_bar.pack()
         self.progress_bar.set(0)
         self.counter_label = ctk.CTkLabel(
             container,
             text="准备中",
-            text_color="#5F6B76",
+            text_color=COLOR_MUTED,
             font=ctk.CTkFont(size=13),
         )
         self.counter_label.pack(pady=(12, 18))
@@ -216,6 +247,11 @@ class UpdaterWindow:
             command=self.root.destroy,
         )
         self.close_button.pack()
+        self.close_button.configure(
+            fg_color=COLOR_SURFACE_ALT,
+            hover_color=COLOR_SURFACE_ALT,
+            text_color_disabled=COLOR_MUTED,
+        )
 
     def _worker(self) -> None:
         try:
@@ -261,7 +297,8 @@ class UpdaterWindow:
         }
         self.stage_label.configure(text=titles[payload.phase])
         value = payload.completed_files / payload.total_files if payload.total_files > 0 else 0
-        self.progress_bar.set(min(1.0, max(0.0, value)))
+        self._animate_progress(min(1.0, max(0.0, value)))
+        self._render_stage_state(payload.phase)
         if payload.total_files > 0:
             self.counter_label.configure(
                 text=f"{payload.completed_files} / {payload.total_files}  {payload.current_file}"
@@ -269,11 +306,60 @@ class UpdaterWindow:
         else:
             self.counter_label.configure(text="准备中")
 
+    def _render_stage_state(self, phase: InstallPhase) -> None:
+        titles = ("等待关闭", "备份", "安装", "完成")
+        current = {
+            "waiting": 0,
+            "backing_up": 1,
+            "installing": 2,
+            "rolling_back": 2,
+            "complete": 3,
+        }[phase]
+        for index, label in enumerate(self.stage_labels):
+            if index < current:
+                prefix, foreground, background = "✓", COLOR_SUCCESS, COLOR_SUCCESS_SOFT
+            elif index == current:
+                prefix = "!" if phase == "rolling_back" else "●"
+                foreground = COLOR_DANGER if phase == "rolling_back" else COLOR_ACCENT
+                background = COLOR_DANGER_SOFT if phase == "rolling_back" else COLOR_ACCENT_SOFT
+            else:
+                prefix, foreground, background = "○", COLOR_MUTED, COLOR_SURFACE_ALT
+            label.configure(
+                text=f"{prefix}  {titles[index]}",
+                text_color=foreground,
+                fg_color=background,
+            )
+
+    def _animate_progress(self, target: float) -> None:
+        if self.progress_animation_id is not None:
+            self.root.after_cancel(self.progress_animation_id)
+            self.progress_animation_id = None
+        try:
+            start = float(self.progress_bar.get())
+        except (AttributeError, TypeError, ValueError):
+            start = 0.0
+        steps = 9
+
+        def tick(step: int = 0) -> None:
+            progress = min(1.0, max(0.0, step / steps))
+            eased = 1.0 - ((1.0 - progress) ** 3)
+            self.progress_bar.set(start + ((target - start) * eased))
+            if step < steps and self.root.winfo_exists():
+                self.progress_animation_id = self.root.after(
+                    ANIMATION_FRAME_MS,
+                    lambda: tick(step + 1),
+                )
+            else:
+                self.progress_animation_id = None
+
+        tick()
+
     def _render_success(self) -> None:
         self.active = False
         self.stage_label.configure(text="更新完成，即将重新启动")
         self.description_label.configure(text="新版本已经安装完成。")
-        self.progress_bar.set(1)
+        self._animate_progress(1)
+        self._render_stage_state("complete")
         self.counter_label.configure(text="100%")
         self.root.after(1000, self._restart_and_close)
 
@@ -305,7 +391,12 @@ class UpdaterWindow:
         self.stage_label.configure(text="更新失败")
         self.description_label.configure(text=message, wraplength=410)
         self.counter_label.configure(text="")
-        self.close_button.configure(state="normal")
+        self.close_button.configure(
+            state="normal",
+            fg_color=COLOR_DANGER_SOFT,
+            hover_color="#E8CBC5",
+            text_color=COLOR_DANGER,
+        )
 
     def _on_close(self) -> None:
         if not self.active:

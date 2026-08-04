@@ -1228,6 +1228,72 @@ fallback:
         self.assertEqual(result, 0)
         self.assertIn("已处理格式：是", text)
 
+    def test_build_plan_emits_real_scan_and_plan_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mkdir(root / "0507 军牌钥匙扣 1单2个")
+            mkdir(root / "0508 军牌项链 1单1个")
+            events = []
+
+            _items, groups = build_plan(
+                root,
+                test_config(),
+                "dry-run",
+                root / "rename_log.csv",
+                progress_callback=events.append,
+            )
+
+        scan_events = [event for event in events if event["phase"] == "scan"]
+        self.assertEqual(scan_events[0]["current"], 0)
+        self.assertEqual(scan_events[-1]["current"], 2)
+        self.assertEqual(scan_events[-1]["total"], 2)
+        self.assertEqual(events[-1]["phase"], "plan")
+        self.assertEqual(events[-1]["current"], len(groups))
+
+    def test_apply_compress_and_undo_emit_per_item_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mkdir(root / "0507 军牌钥匙扣 1单2个")
+            log_path = root / "rename_log.csv"
+            run_log_path = root / RUN_LOG_NAME
+            _items, groups = build_plan(root, test_config(), "apply", log_path)
+            data, run = create_apply_run(root, run_log_path, groups)
+            events = []
+
+            completed, _failed = apply_plan(
+                groups,
+                log_path,
+                run_log_path,
+                data,
+                run,
+                progress_callback=events.append,
+            )
+            compress_groups(
+                completed,
+                log_path,
+                run_log_path,
+                data,
+                run,
+                progress_callback=events.append,
+            )
+            update_run_status(run_log_path, data, run, "success")
+            undo_result = undo_last(
+                root,
+                log_path,
+                run_log_path,
+                confirmed=True,
+                progress_callback=events.append,
+            )
+
+        apply_events = [event for event in events if event["phase"] == "apply"]
+        compress_events = [event for event in events if event["phase"] == "compress"]
+        undo_events = [event for event in events if event["phase"] == "undo"]
+        self.assertEqual(apply_events[-1]["current"], apply_events[-1]["total"])
+        self.assertEqual(compress_events[-1]["current"], compress_events[-1]["total"])
+        self.assertEqual(undo_events[-1]["current"], undo_events[-1]["total"])
+        self.assertEqual(undo_result, 0)
+        self.assertEqual(events[-1]["phase"], "complete")
+
 
 if __name__ == "__main__":
     unittest.main()

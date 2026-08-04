@@ -23,7 +23,7 @@ from launcher_core import (
     SETTINGS_NAME,
     app_base_dir,
 )
-from launcher_gui import LauncherGui
+from launcher_gui import COLOR_ACCENT, COLOR_NAV_ITEM, LauncherGui
 from update_manager import DownloadProgress, UpdateCancelled
 
 
@@ -56,8 +56,8 @@ class LauncherGuiSmokeTests(unittest.TestCase):
 
     def test_missing_version_file_uses_250_fallback_in_gui(self):
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(launcher_gui.display_version(Path(tmp)), "2.5.2")
-            self.assertIn("v2.5.2", launcher_gui.APP_TITLE)
+            self.assertEqual(launcher_gui.display_version(Path(tmp)), "2.6.0")
+            self.assertIn("v2.6.0", launcher_gui.APP_TITLE)
 
     def setUp(self) -> None:
         self.saved_gui_state = {
@@ -94,7 +94,7 @@ class LauncherGuiSmokeTests(unittest.TestCase):
             else:
                 self.gui.show_task_page(self.saved_gui_state["run_mode"])
             self.gui._set_update_status("latest")
-            if self.gui.update_overlay is not None:
+            if self.gui.update_status in {"downloading", "verifying", "preparing_install", "updater_started"}:
                 self.gui._release_update_lock()
             self.gui.manual_update_info = None
             while True:
@@ -235,10 +235,10 @@ class LauncherGuiSmokeTests(unittest.TestCase):
     def test_navigation_color_helper_sets_only_requested_page_active(self):
         self.gui._set_navigation_colors("history")
 
-        self.assertEqual(self.gui.history_nav_button.cget("fg_color"), "#F05A28")
-        self.assertEqual(self.gui.config_nav_button.cget("fg_color"), "#1B2630")
+        self.assertEqual(self.gui.history_nav_button.cget("fg_color"), COLOR_ACCENT)
+        self.assertEqual(self.gui.config_nav_button.cget("fg_color"), COLOR_NAV_ITEM)
         for button in self.gui.mode_buttons.values():
-            self.assertEqual(button.cget("fg_color"), "#1B2630")
+            self.assertEqual(button.cget("fg_color"), COLOR_NAV_ITEM)
 
     def test_history_page_starts_hidden_and_entering_without_root_shows_empty_state(self):
         self.gui.root_path.set("")
@@ -478,20 +478,22 @@ class LauncherGuiSmokeTests(unittest.TestCase):
             "请选择一条执行记录",
         )
 
-    def test_cancelled_config_discard_does_not_enter_history(self):
+    def test_dirty_config_uses_inline_navigation_guard(self):
         self.run_action(self.gui.show_config_page)
         self.gui.config_dirty = True
 
-        with (
-            patch.object(self.gui, "confirm_discard_config_changes", return_value=False),
-            patch("launcher_gui.load_apply_history") as loader,
-        ):
+        with patch("launcher_gui.load_apply_history") as loader:
             self.run_action(self.gui.show_history_page)
 
         loader.assert_not_called()
         self.assertEqual(self.gui.active_page, "config")
         self.assertEqual(self.gui.config_page.winfo_manager(), "grid")
         self.assertEqual(self.gui.history_page.winfo_manager(), "")
+        self.assertEqual(self.gui.config_guard_frame.winfo_manager(), "grid")
+
+        with patch("launcher_gui.load_apply_history", return_value=ApplyHistoryState(runs=())):
+            self.run_action(lambda: self.gui.resolve_config_navigation("discard"))
+        self.assertEqual(self.gui.active_page, "history")
 
     def test_task_and_config_pages_hide_history(self):
         with patch(
@@ -519,19 +521,19 @@ class LauncherGuiSmokeTests(unittest.TestCase):
         ):
             self.run_action(self.gui.show_history_page)
 
-        self.assertEqual(self.gui.history_nav_button.cget("fg_color"), "#F05A28")
-        self.assertEqual(self.gui.config_nav_button.cget("fg_color"), "#1B2630")
+        self.assertEqual(self.gui.history_nav_button.cget("fg_color"), COLOR_ACCENT)
+        self.assertEqual(self.gui.config_nav_button.cget("fg_color"), COLOR_NAV_ITEM)
         for button in self.gui.mode_buttons.values():
-            self.assertEqual(button.cget("fg_color"), "#1B2630")
+            self.assertEqual(button.cget("fg_color"), COLOR_NAV_ITEM)
 
         self.run_action(self.gui.show_config_page)
-        self.assertEqual(self.gui.config_nav_button.cget("fg_color"), "#F05A28")
-        self.assertEqual(self.gui.history_nav_button.cget("fg_color"), "#1B2630")
+        self.assertEqual(self.gui.config_nav_button.cget("fg_color"), COLOR_ACCENT)
+        self.assertEqual(self.gui.history_nav_button.cget("fg_color"), COLOR_NAV_ITEM)
 
         self.run_action(lambda: self.gui.show_task_page("undo-last"))
-        self.assertEqual(self.gui.history_nav_button.cget("fg_color"), "#1B2630")
-        self.assertEqual(self.gui.config_nav_button.cget("fg_color"), "#1B2630")
-        self.assertEqual(self.gui.mode_buttons["undo-last"].cget("fg_color"), "#F05A28")
+        self.assertEqual(self.gui.history_nav_button.cget("fg_color"), COLOR_NAV_ITEM)
+        self.assertEqual(self.gui.config_nav_button.cget("fg_color"), COLOR_NAV_ITEM)
+        self.assertEqual(self.gui.task_nav_button.cget("fg_color"), COLOR_ACCENT)
 
     def test_update_window_is_single_instance(self):
         self.open_window()
@@ -540,6 +542,132 @@ class LauncherGuiSmokeTests(unittest.TestCase):
         self.run_action(self.gui.open_update_window)
 
         self.assertIs(self.gui.update_window, first)
+
+    def test_workspace_uses_single_preview_apply_switch(self):
+        self.run_action(lambda: self.gui._on_workspace_mode_selected("整理"))
+
+        self.assertEqual(self.gui.run_mode.get(), "apply")
+        self.assertEqual(self.gui.primary_action_button.cget("text"), "开始整理")
+        self.assertTrue(self.gui.preview_acknowledged.get())
+
+        self.run_action(lambda: self.gui._on_workspace_mode_selected("预览"))
+        self.assertEqual(self.gui.run_mode.get(), "dry-run")
+        self.assertEqual(self.gui.primary_action_button.cget("text"), "扫描预览")
+
+    def test_workspace_accordions_start_collapsed_and_open_one_at_a_time(self):
+        self.assertTrue(all(frame.winfo_manager() == "" for frame in self.gui.accordion_contents.values()))
+
+        self.run_action(lambda: self.gui.toggle_accordion("运行选项"))
+        self.assertEqual(self.gui.accordion_contents["运行选项"].winfo_manager(), "grid")
+        self.run_action(lambda: self.gui.toggle_accordion("高级路径"))
+        self.run_until(lambda: self.gui.accordion_contents["运行选项"].winfo_manager() == "")
+        self.assertEqual(self.gui.accordion_contents["高级路径"].winfo_manager(), "grid")
+
+    def test_success_feedback_places_bottom_right_toast(self):
+        self.run_action(lambda: self.gui.show_feedback("扫描完成", "success"))
+
+        self.assertEqual(self.gui.toast_frame.winfo_manager(), "place")
+        self.assertEqual(self.gui.toast_icon_label.cget("text"), "✓")
+        self.assertEqual(self.gui.toast_message_label.cget("text"), "扫描完成")
+
+    def test_operation_spinner_rotates_and_stops(self):
+        start_angle = self.gui.operation_spinner_angle
+        self.run_action(lambda: self.gui.set_operation_running(True))
+        self.run_until(lambda: self.gui.operation_spinner_angle != start_angle)
+
+        self.run_action(lambda: self.gui.set_operation_running(False))
+
+        self.assertIsNone(self.gui.operation_spinner_after_id)
+
+    def test_disabled_primary_button_has_distinct_visual_state(self):
+        self.run_action(lambda: self.gui._set_button_state(self.gui.primary_action_button, "disabled"))
+
+        self.assertEqual(self.gui.primary_action_button.cget("state"), "disabled")
+        self.assertEqual(self.gui.primary_action_button.cget("fg_color"), launcher_gui.COLOR_SURFACE_ALT)
+
+        self.run_action(lambda: self.gui._set_button_state(self.gui.primary_action_button, "normal"))
+        self.assertEqual(self.gui.primary_action_button.cget("state"), "normal")
+
+    def test_preview_rows_are_rendered_in_multiple_batches(self):
+        rows = [
+            SimpleNamespace(
+                sequence=str(index),
+                original_name=f"folder-{index}",
+                detected_date="0804",
+                detected_category="sample",
+                matched_keyword="sample",
+                orders="1",
+                quantity="1",
+                action="rename",
+                target_name=f"{index}-folder",
+                status="planned",
+                reason="",
+            )
+            for index in range(70)
+        ]
+        self.gui.operation_gate.begin_task()
+        self.run_action(lambda: self.gui._finish_preview_success(rows))
+        first_batch_count = len(self.gui.preview_table.get_children())
+        self.assertGreater(first_batch_count, 0)
+        self.assertLess(first_batch_count, len(rows))
+
+        self.run_until(lambda: len(self.gui.preview_table.get_children()) == len(rows))
+
+        self.assertEqual(self.gui.preview_summary_label.cget("text"), "共 70 项")
+
+    def test_update_verifying_stage_marks_download_complete_and_verify_active(self):
+        self.open_window()
+        self.run_action(lambda: self.gui._set_update_window_state("verifying", "9.9.9"))
+
+        self.assertTrue(self.gui.update_stage_labels[0].cget("text").startswith("✓"))
+        self.assertTrue(self.gui.update_stage_labels[1].cget("text").startswith("●"))
+        self.assertTrue(self.gui.update_stage_labels[2].cget("text").startswith("○"))
+
+    def test_launcher_has_no_application_messagebox_api(self):
+        self.assertFalse(hasattr(launcher_gui, "messagebox"))
+
+    def test_apply_starts_with_yes_without_modal_confirmation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.gui.root_path.set(str(root))
+            self.gui.script_path.set(str(Path(launcher_gui.__file__).with_name("file_helper.py")))
+            self.gui.config_path.set(str(Path(launcher_gui.__file__).with_name("config.yaml")))
+            self.gui.preview_acknowledged.set(True)
+            self.gui.run_mode.set("apply")
+            with patch.object(self.gui, "start_background_command") as start:
+                self.run_action(self.gui.run_in_powershell)
+
+        command = start.call_args.args[0]
+        self.assertIn("--apply", command)
+        self.assertIn("--yes", command)
+
+    def test_background_scan_reports_progress_without_blocking_tk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.gui.root_path.set(tmp)
+
+            def fake_preview(_root, _config, progress_callback):
+                progress_callback({"phase": "scan", "current": 1, "total": 1, "message": "sample"})
+                progress_callback({"phase": "complete", "current": 0, "total": 0, "message": "done", "status": "success"})
+                return []
+
+            with patch("launcher_gui.build_preview_rows", side_effect=fake_preview):
+                self.run_action(self.gui.scan_preview)
+                self.run_until(lambda: "扫描预览完成" in self.gui.feedback_label.cget("text"))
+
+        self.assertEqual(self.gui.preview_summary_label.cget("text"), "共 0 项")
+        self.assertEqual(self.gui.operation_phase_label.cget("text"), "3  任务完成")
+
+    def test_legacy_script_without_progress_events_falls_back_to_exit_code(self):
+        self.run_action(lambda: self.gui._finish_background_operation(0, ""))
+
+        self.assertIn("后台任务已完成", self.gui.feedback_label.cget("text"))
+        self.assertEqual(self.gui.operation_phase_label.cget("text"), "3  任务完成")
+
+    def test_structured_partial_result_stays_inline(self):
+        self.run_action(lambda: self.gui._finish_background_operation(0, "partial"))
+
+        self.assertIn("任务部分成功", self.gui.feedback_label.cget("text"))
+        self.assertEqual(self.gui.operation_phase_label.cget("text"), "3  任务完成")
 
     def test_restart_resets_progress_display_to_zero(self):
         self.open_window()
@@ -575,7 +703,7 @@ class LauncherGuiSmokeTests(unittest.TestCase):
         raised.assert_called_once_with()
         self.assertTrue(bool(self.root.winfo_exists()))
 
-    def test_start_update_adds_overlay_and_cancel_releases_gate(self):
+    def test_start_update_stays_in_main_page_and_cancel_releases_gate(self):
         self.open_window()
         cancelled = threading.Event()
 
@@ -591,9 +719,10 @@ class LauncherGuiSmokeTests(unittest.TestCase):
         with patch("launcher_gui.download_update", side_effect=fake_download):
             self.gui.manual_update_info = self.info
             self.run_action(self.gui.start_update_download)
-            self.run_until(lambda: self.gui.update_overlay is not None)
+            self.run_until(lambda: self.gui.update_status == "downloading")
             self.assertFalse(self.gui.operation_gate.begin_task())
-            self.assertIs(self.root.grab_current(), self.gui.update_window)
+            self.assertEqual(self.gui.active_page, "update")
+            self.assertIsNone(self.root.grab_current())
             self.run_action(self.gui.stop_update_download)
             self.run_until(lambda: self.gui.update_status == "cancelled")
 
@@ -628,7 +757,8 @@ class LauncherGuiSmokeTests(unittest.TestCase):
 
         self.assertEqual(self.gui.update_status, "preparing_install")
         self.assertFalse(cancel_event.is_set())
-        self.assertIs(self.root.grab_current(), self.gui.update_window)
+        self.assertIsNone(self.root.grab_current())
+        self.gui._release_update_lock()
 
     def test_preparing_install_disables_action_button(self):
         self.open_window()
@@ -647,10 +777,11 @@ class LauncherGuiSmokeTests(unittest.TestCase):
 
         self.assertEqual(self.gui.update_action_button.cget("text"), "重新开始更新")
 
-    def test_overlay_uses_exact_dark_color(self):
+    def test_update_overlay_redirects_to_main_window_update_page(self):
         self.run_action(self.gui._show_update_overlay)
 
-        self.assertEqual(self.gui.update_overlay.cget("fg_color"), "#101820")
+        self.assertIsNone(self.gui.update_overlay)
+        self.assertEqual(self.gui.active_page, "update")
 
     def test_close_protocol_keeps_window_open_while_downloading(self):
         self.open_window()
@@ -665,15 +796,11 @@ class LauncherGuiSmokeTests(unittest.TestCase):
     def test_automatic_and_manual_discovery_share_download_entry(self):
         self.open_window()
 
-        with (
-            patch("launcher_gui.messagebox.askyesno", return_value=False) as ask,
-            patch.object(self.gui, "start_update_download") as start,
-        ):
+        with patch.object(self.gui, "start_update_download") as start:
             self.run_action(lambda: self.gui.offer_update(self.info))
             self.assertEqual(self.gui.update_status, "available")
             self.run_action(self.gui.update_action_button.invoke)
             self.assertEqual(start.call_count, 1)
-        ask.assert_not_called()
 
         with patch.object(self.gui, "start_update_download") as start:
             self.run_action(lambda: self.gui._finish_manual_update_check(self.info))
@@ -814,7 +941,7 @@ class LauncherGuiSmokeTests(unittest.TestCase):
 
         self.assertIsNone(self.gui.manual_update_info)
 
-    def test_manual_check_result_after_update_window_close_is_dropped(self):
+    def test_manual_check_result_updates_hidden_update_page(self):
         self.open_window()
         token = self.gui._next_update_check_generation()
         self.gui._set_update_window_state("checking")
@@ -823,8 +950,9 @@ class LauncherGuiSmokeTests(unittest.TestCase):
         self.gui._enqueue_ui_event("check_success", token, self.info, True)
         self.run_action(self.gui._poll_ui_events)
 
-        self.assertIsNone(self.gui.manual_update_info)
-        self.assertFalse(self.gui._update_window_is_open())
+        self.assertIs(self.gui.manual_update_info, self.info)
+        self.assertTrue(self.gui._update_window_is_open())
+        self.assertEqual(self.gui.active_page, "tasks")
 
     def test_check_result_after_download_start_is_ignored(self):
         self.open_window()

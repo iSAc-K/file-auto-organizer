@@ -8,10 +8,12 @@ import launcher_core
 from launcher_core import (
     LauncherSettings,
     OperationGate,
+    OperationProgress,
     PREVIEW_COLUMN_MAX_WIDTH,
     PREVIEW_COLUMN_PADDING,
     PREVIEW_COLUMN_WIDTHS,
     build_command,
+    build_operation_progress_view,
     build_preview_rows,
     build_safety_status_text,
     build_update_status_text,
@@ -27,10 +29,13 @@ from launcher_core import (
     load_settings,
     ps_quote,
     preview_expanded_width,
+    parse_operation_progress_line,
     read_version,
     toggle_preview_column,
     undo_log_status,
     default_window_geometry,
+    ease_out_cubic,
+    responsive_layout_for_width,
     wheel_delta_to_units,
 )
 from update_manager import DownloadProgress
@@ -973,6 +978,55 @@ class LauncherCoreTests(unittest.TestCase):
         self.assertEqual(default_window_geometry(1920, 1080), "1440x900")
         self.assertEqual(default_window_geometry(1366, 768), "1280x720")
         self.assertEqual(default_window_geometry(1200, 680), "1120x600")
+
+    def test_ease_out_cubic_is_clamped_and_moves_quickly_at_start(self):
+        self.assertEqual(ease_out_cubic(-1), 0)
+        self.assertEqual(ease_out_cubic(1.5), 1)
+        self.assertGreater(ease_out_cubic(0.5), 0.5)
+
+    def test_responsive_layout_for_width_has_three_stable_breakpoints(self):
+        self.assertEqual(responsive_layout_for_width(1280).sidebar_width, 218)
+        self.assertEqual(responsive_layout_for_width(1360).sidebar_width, 238)
+        self.assertEqual(responsive_layout_for_width(1440).sidebar_width, 252)
+        self.assertLess(
+            responsive_layout_for_width(1280).feedback_wraplength,
+            responsive_layout_for_width(1440).feedback_wraplength,
+        )
+
+    def test_parse_operation_progress_line_accepts_valid_jsonl_event(self):
+        progress = parse_operation_progress_line(
+            '@@FILE_ORGANIZER_PROGRESS@@ {"phase":"scan","current":2,"total":8,"message":"正在识别"}'
+        )
+
+        self.assertEqual(
+            progress,
+            OperationProgress("scan", current=2, total=8, message="正在识别"),
+        )
+
+    def test_parse_operation_progress_line_rejects_malformed_event(self):
+        self.assertIsNone(parse_operation_progress_line("ordinary output"))
+        self.assertIsNone(parse_operation_progress_line("@@FILE_ORGANIZER_PROGRESS@@ not-json"))
+        self.assertIsNone(
+            parse_operation_progress_line(
+                '@@FILE_ORGANIZER_PROGRESS@@ {"phase":"scan","current":-1}'
+            )
+        )
+
+    def test_operation_progress_view_uses_real_phase_fraction(self):
+        view = build_operation_progress_view(
+            OperationProgress("apply", current=3, total=4, message="正在整理")
+        )
+
+        self.assertEqual(view.phase_label, "执行整理")
+        self.assertEqual(view.count_text, "3/4")
+        self.assertEqual(view.value, 0.75)
+        self.assertFalse(view.indeterminate)
+
+    def test_operation_progress_view_is_indeterminate_without_total(self):
+        view = build_operation_progress_view(OperationProgress("validate", message="检查中"))
+
+        self.assertEqual(view.count_text, "进行中")
+        self.assertTrue(view.indeterminate)
 
 
 if __name__ == "__main__":

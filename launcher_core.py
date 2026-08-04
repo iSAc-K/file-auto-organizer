@@ -6,12 +6,13 @@ import math
 from pathlib import Path
 import sys
 import threading
-from typing import Any, Literal, cast
+from typing import Any, Callable, Literal, cast
 
 from update_manager import DownloadProgress
 
 
 SETTINGS_NAME = "launcher_settings.json"
+PROGRESS_LINE_PREFIX = "@@FILE_ORGANIZER_PROGRESS@@ "
 Mode = Literal["dry-run", "apply", "undo-last"]
 UpdateStatus = Literal[
     "checking",
@@ -137,6 +138,32 @@ class UpdateProgressText:
     percent: str
     value: float
     indeterminate: bool
+
+
+@dataclass(frozen=True)
+class OperationProgress:
+    phase: str
+    current: int | None = None
+    total: int | None = None
+    message: str = ""
+    status: str = "running"
+
+
+@dataclass(frozen=True)
+class OperationProgressView:
+    phase_label: str
+    count_text: str
+    message: str
+    value: float
+    indeterminate: bool
+
+
+@dataclass(frozen=True)
+class ResponsiveLayout:
+    sidebar_width: int
+    outer_padding: int
+    page_padding: int
+    feedback_wraplength: int
 
 
 @dataclass(frozen=True)
@@ -414,6 +441,84 @@ def build_update_progress_text(progress: DownloadProgress) -> UpdateProgressText
     )
 
 
+OPERATION_PHASE_LABELS = {
+    "validate": "验证路径与配置",
+    "scan": "扫描文件夹",
+    "plan": "生成整理计划",
+    "apply": "执行整理",
+    "compress": "压缩最终文件夹",
+    "report": "生成整理报告",
+    "undo": "撤销上次整理",
+    "complete": "任务完成",
+}
+
+
+def parse_operation_progress_line(line: str) -> OperationProgress | None:
+    if not line.startswith(PROGRESS_LINE_PREFIX):
+        return None
+    payload_text = line[len(PROGRESS_LINE_PREFIX) :].strip()
+    try:
+        payload = json.loads(payload_text)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    phase = payload.get("phase")
+    if not isinstance(phase, str) or not phase.strip():
+        return None
+
+    def optional_nonnegative_int(name: str) -> int | None:
+        value = payload.get(name)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(name)
+        return value
+
+    try:
+        current = optional_nonnegative_int("current")
+        total = optional_nonnegative_int("total")
+    except ValueError:
+        return None
+    message = payload.get("message", "")
+    status = payload.get("status", "running")
+    if not isinstance(message, str) or not isinstance(status, str):
+        return None
+    return OperationProgress(
+        phase=phase.strip(),
+        current=current,
+        total=total,
+        message=message,
+        status=status,
+    )
+
+
+def build_operation_progress_view(progress: OperationProgress) -> OperationProgressView:
+    phase_label = OPERATION_PHASE_LABELS.get(progress.phase, progress.phase)
+    has_total = progress.total is not None and progress.total > 0
+    has_current = progress.current is not None
+    if has_total and has_current:
+        current = min(progress.current or 0, progress.total or 0)
+        count_text = f"{current}/{progress.total}"
+        value = current / (progress.total or 1)
+        indeterminate = False
+    elif progress.phase == "complete":
+        count_text = "100%"
+        value = 1.0
+        indeterminate = False
+    else:
+        count_text = "进行中"
+        value = 0.0
+        indeterminate = True
+    return OperationProgressView(
+        phase_label=phase_label,
+        count_text=count_text,
+        message=progress.message,
+        value=value,
+        indeterminate=indeterminate,
+    )
+
+
 def can_cancel_update(status: UpdateStatus) -> bool:
     return status in {"downloading", "verifying"}
 
@@ -454,6 +559,21 @@ def default_window_geometry(screen_width: int, screen_height: int) -> str:
     if screen_height >= 720 and height < 900:
         height = 720
     return f"{width}x{height}"
+
+
+def ease_out_cubic(progress: float) -> float:
+    """Return a clamped ease-out curve suitable for short UI transitions."""
+    value = min(1.0, max(0.0, float(progress)))
+    return 1.0 - ((1.0 - value) ** 3)
+
+
+def responsive_layout_for_width(width: int) -> ResponsiveLayout:
+    """Choose compact launcher dimensions without changing organizer behavior."""
+    if width < 1340:
+        return ResponsiveLayout(218, 12, 18, 720)
+    if width < 1420:
+        return ResponsiveLayout(238, 16, 24, 820)
+    return ResponsiveLayout(252, 18, 28, 900)
 
 
 def find_latest_report(root_path: str | Path, output_dir: str | Path | None = None) -> Path | None:
@@ -671,17 +791,35 @@ def read_version(base_dir: str | Path | None = None) -> str:
     return ""
 
 
-def build_preview_rows(root_path: str | Path, config_path: str | Path | None = None) -> list[PreviewRow]:
-    from file_helper import build_plan, load_config, validate_config
+def build_preview_rows(
+    root_path: str | Path,
+    config_path: str | Path | None = None,
+    progress_callback: Callable[[dict[str, object]], None] | None = None,
+) -> list[PreviewRow]:
+    from file_helper import (
+        build_plan,
+        emit_progress,
+        load_config,
+        safe_write_organize_report,
+        validate_config,
+    )
 
     root = Path(root_path).expanduser().resolve()
     if not root.exists() or not root.is_dir():
         raise ValueError(f"root 不是有效目录：{root}")
     config_file = Path(config_path).expanduser().resolve() if config_path else app_base_dir() / "config.default.yaml"
+    emit_progress(progress_callback, "validate", message="正在验证路径与配置")
     config = load_config(config_file)
     validate_config(config)
     log_path = root / "rename_log.csv"
-    items, groups = build_plan(root, config, "dry-run", log_path, archive_enabled=False)
+    items, groups = build_plan(
+        root,
+        config,
+        "dry-run",
+        log_path,
+        archive_enabled=False,
+        progress_callback=progress_callback,
+    )
     group_by_item = {id(item): group for group in groups for item in group.items}
     rows: list[PreviewRow] = []
     for item in sorted(items, key=lambda current: current.sequence_number or 999999):
@@ -716,6 +854,24 @@ def build_preview_rows(root_path: str | Path, config_path: str | Path | None = N
                 reason=reason,
             )
         )
+    emit_progress(progress_callback, "report", message="正在生成扫描预览报告")
+    safe_write_organize_report(
+        root,
+        items,
+        groups,
+        "dry-run",
+        log_path,
+        archive_enabled=False,
+        config=config,
+    )
+    emit_progress(
+        progress_callback,
+        "complete",
+        current=len(rows),
+        total=len(rows),
+        message=f"扫描预览完成，共 {len(rows)} 项",
+        status="success",
+    )
     return rows
 
 
