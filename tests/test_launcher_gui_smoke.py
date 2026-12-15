@@ -21,6 +21,8 @@ from launcher_core import (
     LEGACY_HISTORY_PARTIAL_TEXT,
     LEGACY_HISTORY_TEXT,
     SETTINGS_NAME,
+    PreviewPlan,
+    PreviewRow,
     app_base_dir,
 )
 from launcher_gui import COLOR_ACCENT, COLOR_NAV_ITEM, LauncherGui
@@ -28,7 +30,7 @@ from update_manager import DownloadProgress, UpdateCancelled
 
 
 class LauncherGuiSmokeTests(unittest.TestCase):
-    TIMEOUT_MS = 2500
+    TIMEOUT_MS = 12000
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -37,8 +39,12 @@ class LauncherGuiSmokeTests(unittest.TestCase):
         cls.app_settings_snapshot = cls._read_settings_snapshot(cls.app_settings_path)
         cls.root = ctk.CTk()
         cls.root.withdraw()
-        with patch.object(LauncherGui, "check_for_updates_async"):
+        with patch.object(LauncherGui, "check_for_updates_async"), patch.object(
+            LauncherGui, "load_settings", lambda gui: gui.defaults
+        ):
             cls.gui = LauncherGui(cls.root)
+        # Flush CustomTkinter's first Windows titlebar update before scheduling quit.
+        cls.root.update()
         cls.gui.settings_path = Path(cls.settings_temp_dir.name) / SETTINGS_NAME
         cls.root.after(0, lambda: cls.root.after(10, cls.root.quit))
         cls.root.mainloop()
@@ -54,10 +60,10 @@ class LauncherGuiSmokeTests(unittest.TestCase):
     def _read_settings_snapshot(path: Path) -> tuple[bool, bytes]:
         return path.exists(), path.read_bytes() if path.exists() else b""
 
-    def test_missing_version_file_uses_250_fallback_in_gui(self):
+    def test_missing_version_file_uses_current_fallback_in_gui(self):
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(launcher_gui.display_version(Path(tmp)), "2.6.0")
-            self.assertIn("v2.6.0", launcher_gui.APP_TITLE)
+            self.assertEqual(launcher_gui.display_version(Path(tmp)), "2.6.1")
+            self.assertIn("v2.6.1", launcher_gui.APP_TITLE)
 
     def setUp(self) -> None:
         self.saved_gui_state = {
@@ -93,19 +99,16 @@ class LauncherGuiSmokeTests(unittest.TestCase):
                     self.gui.show_history_page()
             else:
                 self.gui.show_task_page(self.saved_gui_state["run_mode"])
-            self.gui._set_update_status("latest")
-            if self.gui.update_status in {"downloading", "verifying", "preparing_install", "updater_started"}:
-                self.gui._release_update_lock()
+            self.gui._release_update_lock()
+            self.gui._set_update_window_state("latest")
             self.gui.manual_update_info = None
             while True:
                 try:
                     self.gui.ui_event_queue.get_nowait()
                 except Empty:
                     break
-            self.root.quit()
 
-        self.root.after_idle(cleanup)
-        self._run_mainloop_with_timeout()
+        self.run_action(cleanup)
 
     def _run_mainloop_with_timeout(self) -> None:
         timed_out = False
@@ -125,29 +128,45 @@ class LauncherGuiSmokeTests(unittest.TestCase):
             self.fail("Tk mainloop smoke test timed out")
 
     def run_until(self, predicate) -> None:
+        poll_id = None
+
         def poll() -> None:
+            nonlocal poll_id
+            poll_id = None
             if predicate():
                 self.root.quit()
             else:
-                self.root.after(10, poll)
+                poll_id = self.root.after(10, poll)
 
-        self.root.after_idle(poll)
-        self._run_mainloop_with_timeout()
+        poll_id = self.root.after(0, poll)
+        try:
+            self._run_mainloop_with_timeout()
+        finally:
+            if poll_id is not None:
+                self.root.after_cancel(poll_id)
 
     def run_action(self, action) -> None:
         error: BaseException | None = None
+        invoked = False
 
         def invoke() -> None:
-            nonlocal error
+            nonlocal error, invoked
+            invoked = True
             try:
                 action()
             except BaseException as exc:
                 error = exc
             finally:
-                self.root.after(1, self.root.quit)
+                # Do not leave a delayed quit behind if a busy Tk loop times out.
+                self.root.quit()
 
-        self.root.after(0, invoke)
-        self._run_mainloop_with_timeout()
+        invoke_id = self.root.after(0, invoke)
+        try:
+            self._run_mainloop_with_timeout()
+        finally:
+            if not invoked:
+                self.root.after_cancel(invoke_id)
+        self.assertTrue(invoked, "Tk loop exited before the requested action")
         if error is not None:
             raise error
 
@@ -548,7 +567,7 @@ class LauncherGuiSmokeTests(unittest.TestCase):
 
         self.assertEqual(self.gui.run_mode.get(), "apply")
         self.assertEqual(self.gui.primary_action_button.cget("text"), "开始整理")
-        self.assertTrue(self.gui.preview_acknowledged.get())
+        self.assertFalse(self.gui.preview_acknowledged.get())
 
         self.run_action(lambda: self.gui._on_workspace_mode_selected("预览"))
         self.assertEqual(self.gui.run_mode.get(), "dry-run")
@@ -623,34 +642,100 @@ class LauncherGuiSmokeTests(unittest.TestCase):
         self.assertTrue(self.gui.update_stage_labels[1].cget("text").startswith("●"))
         self.assertTrue(self.gui.update_stage_labels[2].cget("text").startswith("○"))
 
-    def test_launcher_has_no_application_messagebox_api(self):
-        self.assertFalse(hasattr(launcher_gui, "messagebox"))
+    def _sample_preview(self, root):
+        row = PreviewRow("1", "x", "0501", "A", "x", "1", "1", "重命名", "1-x", "planned", "")
+        return PreviewPlan(Path(root), "a" * 64, (row,))
 
-    def test_apply_starts_with_yes_without_modal_confirmation(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self.gui.root_path.set(str(root))
-            self.gui.script_path.set(str(Path(launcher_gui.__file__).with_name("file_helper.py")))
-            self.gui.config_path.set(str(Path(launcher_gui.__file__).with_name("config.yaml")))
-            self.gui.preview_acknowledged.set(True)
+    def test_apply_requires_current_preview_and_dialog(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            self.gui, "start_background_command"
+        ) as start, patch("launcher_gui.messagebox.askyesno", side_effect=[False, True]) as question:
+            self.gui.root_path.set(tmp)
             self.gui.run_mode.set("apply")
-            with patch.object(self.gui, "start_background_command") as start:
-                self.run_action(self.gui.run_in_powershell)
+            self.assertFalse(self.gui.preview_acknowledged.get())
+            self.gui.preview_acknowledged.set(True)
+            self.run_action(self.gui.run_in_powershell)
+            question.assert_not_called()
+            self.gui.preview_plan = self._sample_preview(tmp)
+            self.run_action(self.gui.run_in_powershell)
+            start.assert_not_called()
+            self.assertFalse(self.gui.preview_acknowledged.get())
+            self.gui.preview_acknowledged.set(True)
+            self.run_action(self.gui.run_in_powershell)
+            self.assertIn(tmp, question.call_args.args[1])
+            self.assertIn("--apply --yes --expect-plan " + "a" * 64, start.call_args.args[0])
+            self.assertNotIn("--yes", self.gui.get_preview())
+            self.assertIsNone(self.gui.preview_plan)
 
-        command = start.call_args.args[0]
-        self.assertIn("--apply", command)
-        self.assertIn("--yes", command)
+    def test_path_change_and_failed_rescan_remove_preview(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.gui.root_path.set(tmp)
+            plan = self._sample_preview(tmp)
+            for change in [lambda: self.gui.config_path.set("changed.yaml"),
+                           lambda: self.gui.root_path.set(tmp + "-b"),
+                           lambda: self.gui._finish_preview_failure("read failed")]:
+                self.gui.preview_plan = plan
+                self.gui.preview_acknowledged.set(True)
+                self.gui.preview_table.insert("", "end", values=("old",))
+                self.run_action(change)
+                self.assertFalse(self.gui.preview_table.get_children())
+                self.assertIsNone(self.gui.preview_plan)
+                self.assertFalse(self.gui.preview_acknowledged.get())
+
+    def test_failed_current_report_never_opens_an_earlier_file(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("launcher_gui.os.startfile", create=True) as opened:
+            self.gui.root_path.set(tmp)
+            older = Path(tmp) / "整理报告.xlsx"
+            older.write_bytes(b"old")
+            current = Path(tmp) / "整理报告-001.xlsx"
+            current.write_bytes(b"new")
+            for path in (current, None):
+                event = launcher_gui.OperationProgress("complete", status="success", report_path=str(path or ""))
+                self.gui._handle_ui_event("operation_progress", (event,))
+                self.gui.open_report()
+                opened.assert_called_once_with(current)
+            self.gui._finish_preview_failure("retry")
+            self.gui.open_report()
+            opened.assert_called_once_with(current)
+
+    def test_undo_confirms_correct_batch_without_exposing_yes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            self.gui, "start_background_command"
+        ) as start, patch("launcher_gui.messagebox.askyesno", side_effect=[False, True]) as question:
+            self.gui.root_path.set(tmp)
+            plan = PreviewPlan(Path(tmp), "b" * 64, run_id="batch-85", time="today", moves=3)
+            settings = self.gui.settings_for_mode("undo-last")
+            self.assertFalse(self.gui.undo_acknowledged.get())
+            self.gui.undo_acknowledged.set(True)
+            self.run_action(lambda: self.gui._confirm_undo(plan, settings, True))
+            start.assert_not_called()
+            self.assertIn("batch-85", question.call_args.args[1])
+            self.gui.undo_acknowledged.set(True)
+            self.run_action(lambda: self.gui._confirm_undo(plan, settings, True))
+            self.assertIn("--undo-last --yes --expect-plan " + "b" * 64, start.call_args.args[0])
+            self.assertNotIn("--yes", self.gui.get_preview())
+
+    def test_structured_failure_never_replaced_by_green_success(self):
+        with patch.object(self.gui, "show_feedback") as show:
+            self.run_action(lambda: self.gui._finish_background_operation(0, "failed"))
+            self.assertEqual(show.call_args.args[1], "error")
+
+    def test_no_changes_does_not_show_a_failed_or_completed_batch(self):
+        with patch.object(self.gui, "show_feedback") as show:
+            self.run_action(lambda: self.gui._finish_background_operation(0, "no_changes"))
+            self.assertEqual(show.call_args.args[1], "info")
+            self.assertIn("没有待整理项目", show.call_args.args[0])
 
     def test_background_scan_reports_progress_without_blocking_tk(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.gui.root_path.set(tmp)
 
-            def fake_preview(_root, _config, progress_callback):
+            def fake_preview(_settings, progress_callback):
                 progress_callback({"phase": "scan", "current": 1, "total": 1, "message": "sample"})
                 progress_callback({"phase": "complete", "current": 0, "total": 0, "message": "done", "status": "success"})
-                return []
+                return PreviewPlan(Path(tmp), "a" * 64)
 
-            with patch("launcher_gui.build_preview_rows", side_effect=fake_preview):
+            with patch("launcher_gui.run_preview", side_effect=fake_preview):
                 self.run_action(self.gui.scan_preview)
                 self.run_until(lambda: "扫描预览完成" in self.gui.feedback_label.cget("text"))
 
@@ -734,31 +819,34 @@ class LauncherGuiSmokeTests(unittest.TestCase):
 
     def test_completed_download_and_stop_interleave_at_uncancellable_boundary(self):
         self.open_window()
-        download_returned = threading.Event()
-        allow_worker_to_continue = threading.Event()
+        reached_install = threading.Event()
+        finish_install = threading.Event()
 
-        def fake_download(_info, cancel_event, progress_callback):
-            download_returned.set()
-            if not allow_worker_to_continue.wait(2.0):
-                raise TimeoutError("worker was not released")
-            return Path("update.zip")
+        def wait_at_install(*_args):
+            # Keep the worker at the exact boundary under test. Otherwise its immediate
+            # PermissionError and the preparing event can arrive in the same Tk poll.
+            reached_install.set()
+            if not finish_install.wait(self.TIMEOUT_MS / 1000):
+                raise TimeoutError("installation check was not released")
+            return False
 
         with (
-            patch("launcher_gui.download_update", side_effect=fake_download),
-            patch("launcher_gui.os.access", return_value=False),
+            patch("launcher_gui.download_update", return_value=Path("update.zip")),
+            patch.object(launcher_gui.sys, "frozen", True, create=True),
+            patch("launcher_gui.os.access", side_effect=wait_at_install),
         ):
             self.gui.manual_update_info = self.info
-            self.run_action(self.gui.start_update_download)
-            self.assertTrue(download_returned.wait(2.0))
-            allow_worker_to_continue.set()
-            self.run_until(lambda: self.gui.update_status == "preparing_install")
-            cancel_event = self.gui.update_cancel_event
-            self.run_action(self.gui.stop_update_download)
-
-        self.assertEqual(self.gui.update_status, "preparing_install")
-        self.assertFalse(cancel_event.is_set())
-        self.assertIsNone(self.root.grab_current())
-        self.gui._release_update_lock()
+            try:
+                self.run_action(self.gui.start_update_download)
+                self.run_until(lambda: reached_install.is_set() and self.gui.update_status == "preparing_install")
+                cancel_event = self.gui.update_cancel_event
+                self.run_action(self.gui.stop_update_download)
+                self.assertEqual(self.gui.update_status, "preparing_install")
+                self.assertFalse(cancel_event.is_set())
+                self.assertIsNone(self.root.grab_current())
+            finally:
+                finish_install.set()
+            self.run_until(lambda: self.gui.update_status == "failed")
 
     def test_preparing_install_disables_action_button(self):
         self.open_window()
@@ -859,6 +947,63 @@ class LauncherGuiSmokeTests(unittest.TestCase):
         self.assertFalse(auto.is_alive())
         self.assertFalse(manual.is_alive())
 
+    def test_source_download_never_starts_installer_or_overwrites_source(self):
+        with patch("launcher_gui.download_update", return_value=Path("downloaded.zip")), patch(
+            "launcher_gui.subprocess.Popen"
+        ) as process, patch("launcher_gui.shutil.copy2") as replace_file, patch.object(
+            self.gui, "_enqueue_ui_event"
+        ) as enqueue:
+            self.gui._download_and_start_update(self.info)
+        enqueue.assert_called_once_with("source_downloaded", Path("downloaded.zip"), self.info.version)
+        process.assert_not_called()
+        replace_file.assert_not_called()
+
+    def test_config_page_cannot_be_entered_during_update(self):
+        self.open_window()
+        for phase in launcher_gui.UPDATING:
+            self.gui._set_update_window_state(phase)
+            self.run_action(self.gui.show_config_page)
+            self.assertNotEqual(self.gui.active_page, "config")
+            self.assertEqual(self.gui.config_nav_button.cget("state"), "disabled")
+        self.gui._finish_update_cancelled()
+        self.run_action(self.gui.show_config_page)
+        self.assertEqual(self.gui.active_page, "config")
+        self.assertEqual(self.gui.config_nav_button.cget("state"), "normal")
+
+    def test_config_editor_blocks_corrupt_and_changed_user_config(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.gui, "base_dir", Path(tmp)):
+            base = Path(tmp)
+            (base / "config.default.yaml").write_bytes((app_base_dir() / "config.default.yaml").read_bytes())
+            user = base / "user_config.yaml"
+            user.write_bytes(b"categories: [")
+            self.run_action(self.gui.load_config_editor)
+            self.assertFalse(self.gui.save_config_editor())
+            self.assertEqual(user.read_bytes(), b"categories: [")
+            user.write_bytes(b"{}")
+            self.run_action(self.gui.load_config_editor)
+            user.write_bytes(b'{"categories":{"New":{"custom":true,"keywords":["keep"]}}}')
+            self.assertFalse(self.gui.save_config_editor())
+            self.assertIn(b"keep", user.read_bytes())
+
+    def test_config_editor_roundtrip_preserves_disabled_custom_alias_and_invalidates_plan(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.gui, "base_dir", Path(tmp)):
+            base = Path(tmp)
+            (base / "config.default.yaml").write_bytes((app_base_dir() / "config.default.yaml").read_bytes())
+            (base / "user_config.yaml").write_text(
+                '{"categories":{"刀叉":{"notes":"自定义说明"}}}', encoding="utf-8",
+            )
+            self.run_action(self.gui.load_config_editor)
+            entry = self.gui.config_entries["刀叉"]
+            entry["keywords"].append({"text": "餐具", "official": False, "enabled": False})
+            self.gui.preview_plan = self._sample_preview(tmp)
+            self.assertTrue(self.gui.save_config_editor())
+            self.assertIsNone(self.gui.preview_plan)
+            self.run_action(self.gui.load_config_editor)
+            alias = next(x for x in self.gui.config_entries["刀叉"]["keywords"] if x["text"] == "餐具")
+            self.assertFalse(alias["enabled"])
+            self.assertFalse(alias["official"])
+            self.assertEqual(self.gui.loaded_user_config["categories"]["刀叉"]["notes"], "自定义说明")
+
     def test_download_worker_failure_never_calls_tk(self):
         self.open_window()
         self.gui.update_cancel_event = threading.Event()
@@ -866,7 +1011,8 @@ class LauncherGuiSmokeTests(unittest.TestCase):
         with (
             patch("launcher_gui.download_update", return_value=Path("update.zip")),
             patch("launcher_gui.os.access", return_value=True),
-            patch("launcher_gui.Path.exists", return_value=True),
+            patch.object(launcher_gui.sys, "frozen", True, create=True),
+            patch("launcher_gui.Path.is_file", return_value=True),
             patch("launcher_gui.shutil.copy2"),
             patch("launcher_gui.subprocess.Popen", side_effect=OSError("launch failed")),
             patch.object(self.root, "after", side_effect=AssertionError("Tk API from worker")),

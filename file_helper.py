@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -18,19 +19,16 @@ import shutil
 import string
 import subprocess
 import sys
+import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from xml.sax.saxutils import escape
 
-from config_manager import ConfigConflictError, load_user_config, merge_user_config
-
-try:
-    import yaml
-except ImportError:  # PyYAML is recommended, but the default config has a fallback parser.
-    yaml = None
-
+from config_manager import (
+    exclusive_file_lock, load_user_config, merge_user_config, parse_rule_document, validate_rule_types,
+)
 
 ARCHIVE_EXTENSIONS = {".zip", ".rar", ".7z"}
 RUN_LOG_NAME = "organizer_run_log.json"
@@ -40,6 +38,7 @@ MAX_APPLY_RUNS = 100
 REPORT_NAME = "整理报告.xlsx"
 PROGRESS_ENV_NAME = "FILE_ORGANIZER_PROGRESS"
 PROGRESS_LINE_PREFIX = "@@FILE_ORGANIZER_PROGRESS@@ "
+PREVIEW_LINE_PREFIX = "@@FILE_ORGANIZER_PREVIEW@@ "
 UNDOABLE_RUN_STATUSES = {"success", "partial"}
 WINDOWS_ILLEGAL_CHARS = r'\/:*?"<>|'
 SYSTEM_FOLDER_NAMES = {"__pycache__", ".git", ".hg", ".svn", ".venv", "venv", "env"}
@@ -143,6 +142,7 @@ def emit_progress(
     total: Optional[int] = None,
     message: str = "",
     status: str = "running",
+    report_path: Optional[str] = None,
 ) -> None:
     if callback is None:
         return
@@ -155,6 +155,8 @@ def emit_progress(
         event["current"] = max(0, int(current))
     if total is not None:
         event["total"] = max(0, int(total))
+    if report_path is not None:
+        event["report_path"] = report_path
     callback(event)
 
 
@@ -220,6 +222,8 @@ class WorkItem:
     final_path: Optional[Path] = None
     naming_template: str = ""
     inner_name: str = ""
+    applied: bool = False
+    plan_failed: bool = False
 
 
 @dataclass
@@ -235,6 +239,7 @@ class PlanGroup:
     target_path: Path
     naming_template: str
     reason: str
+    apply_error: str = ""
 
 
 @dataclass
@@ -270,90 +275,15 @@ def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]
     return result
 
 
-def parse_scalar(value: str) -> Any:
-    value = value.strip()
-    if value == "[]":
-        return []
-    if value.lower() == "true":
-        return True
-    if value.lower() == "false":
-        return False
-    if (value.startswith('"') and value.endswith('"')) or (value.startswith("'") and value.endswith("'")):
-        return value[1:-1]
-    try:
-        return int(value)
-    except ValueError:
-        return value
-
-
-def simple_yaml_load(text: str) -> Dict[str, Any]:
-    lines: List[Tuple[int, str]] = []
-    for original in text.splitlines():
-        if not original.strip() or original.lstrip().startswith("#"):
-            continue
-        lines.append((len(original) - len(original.lstrip(" ")), original.strip()))
-
-    def parse_block(index: int, indent: int) -> Tuple[Any, int]:
-        if index >= len(lines):
-            return {}, index
-        if lines[index][1].startswith("- "):
-            values: List[Any] = []
-            while index < len(lines):
-                line_indent, content = lines[index]
-                if line_indent != indent or not content.startswith("- "):
-                    break
-                rest = content[2:].strip()
-                index += 1
-                if rest:
-                    values.append(parse_scalar(rest))
-                else:
-                    child, index = parse_block(index, indent + 2)
-                    values.append(child)
-            return values, index
-
-        values: Dict[str, Any] = {}
-        while index < len(lines):
-            line_indent, content = lines[index]
-            if line_indent < indent:
-                break
-            if line_indent > indent:
-                break
-            if ":" not in content:
-                raise ConfigError(f"无法解析 YAML 行：{content}")
-            key, rest = content.split(":", 1)
-            key = key.strip().strip('"').strip("'")
-            rest = rest.strip()
-            index += 1
-            if rest:
-                values[key] = parse_scalar(rest)
-            else:
-                child, index = parse_block(index, indent + 2)
-                values[key] = child
-        return values, index
-
-    parsed, final = parse_block(0, 0)
-    if final != len(lines) or not isinstance(parsed, dict):
-        raise ConfigError("内置 YAML 解析器无法完整解析 config.yaml，请安装 PyYAML。")
-    return parsed
-
-
 def load_config(config_path: Path) -> Dict[str, Any]:
-    if not config_path.exists():
-        print(f"提示：找不到配置文件，使用内置默认配置：{config_path}")
-        return dict(DEFAULT_CONFIG)
-    text = config_path.read_text(encoding="utf-8").lstrip("\ufeff")
-    try:
-        loaded = simple_yaml_load(text) if yaml is None else (yaml.safe_load(text) or {})
-    except Exception as exc:
-        raise ConfigError(f"config.yaml 读取失败：{exc}") from exc
-    if not isinstance(loaded, dict):
-        raise ConfigError("config.yaml 顶层必须是字典。")
+    # Missing / damaged rules must never silently switch a real run to generic naming.
+    loaded = load_raw_config(config_path)
     effective = deep_merge(DEFAULT_CONFIG, loaded)
     if config_path.name.casefold() == "config.default.yaml":
         user_path = config_path.with_name("user_config.yaml")
         try:
             effective = merge_user_config(effective, load_user_config(user_path))
-        except (ValueError, ConfigConflictError) as exc:
+        except ValueError as exc:
             raise ConfigError(f"user_config.yaml 读取失败：{exc}") from exc
     return effective
 
@@ -428,11 +358,10 @@ def loaded_config_text(config_path: Path) -> str:
 def load_raw_config(config_path: Path) -> Dict[str, Any]:
     text = loaded_config_text(config_path)
     try:
-        loaded = simple_yaml_load(text) if yaml is None else (yaml.safe_load(text) or {})
+        loaded = parse_rule_document(text)
+        validate_rule_types(loaded)
     except Exception as exc:
-        raise ConfigError(f"config.yaml 读取失败：{exc}") from exc
-    if not isinstance(loaded, dict):
-        raise ConfigError("config.yaml 顶层必须是字典。")
+        raise ConfigError(f"配置 {config_path.name} 读取失败：{exc}") from exc
     return loaded
 
 
@@ -542,7 +471,7 @@ def check_config_diagnostics(config_path: Path) -> Tuple[int, List[Tuple[str, st
 
     try:
         validate_config(config)
-        diagnostics.append(("OK", "config.yaml 可以正常读取并通过基础校验"))
+        diagnostics.append(("OK", f"{config_path.name} 可以正常读取并通过基础校验"))
     except Exception as exc:
         diagnostics.append(("ERROR", str(exc)))
 
@@ -589,18 +518,42 @@ def write_log(log_path: Path, row: Dict[str, Any]) -> None:
         writer.writerow({field: row.get(field, "") for field in LOG_FIELDS})
 
 
+class RunLog(dict):
+    """A loaded log also remembers which revision was read, outside the JSON."""
+    revision: Optional[Tuple[int, int, int]] = None
+
+
+def log_revision(path: Path) -> Optional[Tuple[int, int, int]]:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
+def unique_log_fields(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"撤销记录包含重复字段 {key}，请核对原始日志。")
+        result[key] = value
+    return result
+
+
 def load_run_log(run_log_path: Path) -> Dict[str, Any]:
-    if not run_log_path.exists():
-        return {"runs": []}
+    revision = log_revision(run_log_path)
+    if revision is None:
+        return RunLog(runs=[])
     with run_log_path.open("r", encoding="utf-8-sig") as f:
-        data = json.load(f)
+        data = json.load(f, object_pairs_hook=unique_log_fields)
     if not isinstance(data, dict):
         raise ValueError("organizer_run_log.json 顶层必须是对象。")
-    runs = data.get("runs", [])
+    runs = data.get("runs")
     if not isinstance(runs, list):
         raise ValueError("organizer_run_log.json 中 runs 必须是列表。")
-    data["runs"] = runs
-    return data
+    result = RunLog(data)
+    result.revision = revision
+    return result
 
 
 def is_apply_run(run: Any) -> bool:
@@ -617,19 +570,30 @@ def prune_apply_runs(data: Dict[str, Any], limit: int = MAX_APPLY_RUNS) -> None:
 
 def safe_write_run_log(run_log_path: Path, data: Dict[str, Any]) -> None:
     prune_apply_runs(data)
-    tmp_path = run_log_path.with_name(RUN_LOG_TMP_NAME)
+    tmp_path = None
     try:
         run_log_path.parent.mkdir(parents=True, exist_ok=True)
-        with tmp_path.open("w", encoding="utf-8", newline="\n") as f:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", delete=False,
+            dir=run_log_path.parent, prefix=RUN_LOG_NAME + ".", suffix=".tmp",
+        ) as f:
+            tmp_path = Path(f.name)
             json.dump(data, f, ensure_ascii=False, indent=2)
             f.write("\n")
+        if isinstance(data, RunLog) and log_revision(run_log_path) != data.revision:
+            raise OSError("运行日志已被其他进程修改，拒绝覆盖。")
+        next_revision = log_revision(tmp_path)
         os.replace(tmp_path, run_log_path)
+        if isinstance(data, RunLog):
+            data.revision = next_revision
     except OSError as exc:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise RunLogWriteError(f"无法安全写入运行日志：{exc}") from exc
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def history_result_id(index: int) -> str:
@@ -941,7 +905,7 @@ def xlsx_sheet_xml(rows: List[List[Any]]) -> str:
 
 def write_xlsx(path: Path, rows: List[List[Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as zf:
+    with zipfile.ZipFile(path, "x", compression=zipfile.ZIP_STORED) as zf:
         zf.writestr(
             "[Content_Types].xml",
             """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -999,10 +963,12 @@ def compression_plan_status(group: PlanGroup, archive_enabled: bool, mode: str, 
         status = compression_status[key]
         return ("是" if status == "已压缩" else "否"), status
     zip_path = zip_path_for_folder(group.target_path)
+    if mode == "apply":
+        return "否", "未压缩：" + (detail_reason(group.apply_error) or "未执行")
     if group_target_conflicts(group):
         return "否", "未压缩：目标冲突"
     if zip_path.exists():
-        return "是", "压缩包冲突"
+        return "否", "压缩包冲突"
     if mode == "dry-run":
         return "是", "计划压缩"
     return "是", "未执行"
@@ -1030,20 +996,19 @@ def build_report_rows(
         is_skip = bool(item.skip_reason)
         if item.skip_reason:
             reason_parts.append(detail_reason(item.skip_reason))
-        if group and group_target_conflicts(group):
+        if group and mode == "dry-run" and group_target_conflicts(group):
             is_skip = True
             reason_parts.append("目标冲突")
         if group and mode == "apply" and completed_groups is not None and id(group) not in completed_group_ids:
-            is_skip = True
-            if "目标冲突" not in reason_parts:
-                reason_parts.append("执行未完成或已跳过")
+            is_skip = not item.applied
+            reason_parts.append(detail_reason(group.apply_error) or "执行未完成或已跳过")
         if item.skip_reason and not reason_parts:
             reason_parts.append(item.skip_reason)
         compressed, compress_status = compression_plan_status(group, archive_enabled, mode, compression_status) if group else ("否", "未生成整理计划")
-        undo_supported = "是" if mode == "apply" and group and id(group) in completed_group_ids else ("计划支持" if mode == "dry-run" and group and not is_skip else "否")
+        undo_supported = "是" if mode == "apply" and item.applied else ("计划支持" if mode == "dry-run" and group and not is_skip else "否")
         rows.append(
             {
-                "原始路径": absolute_text(item.current_path),
+                "原始路径": absolute_text(item.archive_path or item.current_path),
                 "目标路径": absolute_text(target_path) if target_path else "",
                 "识别日期": item.detection.date_label,
                 "识别品类": item.detection.category,
@@ -1052,11 +1017,11 @@ def build_report_rows(
                 "数量": item.detection.quantity,
                 "是否合并": "是" if group and group.is_merge else "否",
                 "是否跳过": "是" if is_skip else "否",
-                "跳过原因": "；".join(dict.fromkeys(part for part in reason_parts if part)),
+                "跳过原因": "；".join(dict.fromkeys(part for part in reason_parts if part)) if is_skip else "",
                 "是否压缩": compressed,
                 "压缩状态": compress_status,
                 "undo支持": undo_supported,
-                "备注": "计划执行" if mode == "dry-run" else "实际结果",
+                "备注": "；".join(["计划执行" if mode == "dry-run" else "实际结果"] + ([] if is_skip else reason_parts)),
             }
         )
     return rows
@@ -1187,9 +1152,18 @@ def top_component(name: str) -> str:
 
 def archive_outer_name(archive: Path, entries: List[str]) -> Tuple[str, Path]:
     tops = {top_component(name) for name in entries if top_component(name)}
-    if len(tops) == 1:
+    # A single ordinary file is not a directory. Its name must not affect detection.
+    if len(tops) == 1 and any("/" in name.replace("\\", "/") for name in entries):
         return next(iter(tops)), archive.parent
     return archive.stem, archive.parent / archive.stem
+
+
+def processed_reason(name: str, config: Dict[str, Any]) -> str:
+    if is_generated_merge_folder_name(name):
+        return "识别为已生成的合并目标目录，跳过，避免作为来源重复统计。"
+    if is_already_processed(name, config):
+        return "可能已经整理过，默认跳过。"
+    return ""
 
 
 def is_already_processed(name: str, config: Dict[str, Any]) -> bool:
@@ -1230,10 +1204,9 @@ def existing_root_folders(root: Path, config: Dict[str, Any]) -> List[WorkItem]:
             created_time=stat.st_ctime,
             modified_time=stat.st_mtime,
         )
-        if is_generated_merge_folder_name(path.name):
-            item.skip_reason = "识别为已生成的合并目标目录，跳过，避免作为来源重复统计。"
-        elif is_already_processed(path.name, config):
-            item.skip_reason = "可能已经整理过，默认跳过。"
+        item.skip_reason = processed_reason(path.name, config)
+        if path.is_symlink() or path.resolve() != path.absolute():
+            item.skip_reason = "跳过链接或重定向目录。"
         items.append(item)
     return items
 
@@ -1353,17 +1326,27 @@ def normalize_date(month: int, day: int) -> Optional[str]:
 def detect_dates(original_name: str, unknown: str) -> Tuple[List[str], str, List[str]]:
     sources: List[str] = []
     found: List[str] = []
-    patterns = [
-        re.compile(r"(?<!\d)(?:20\d{2})[-.]?(0[1-9]|1[0-2])[-.]?([0-2]\d|3[01])(?!\d)"),
-        re.compile(r"(?<!\d)(0?[1-9]|1[0-2])[-.](0?[1-9]|[12]\d|3[01])(?!\d)"),
-        re.compile(r"(?<!\d)(0[1-9]|1[0-2])([0-2]\d|3[01])(?!\d)"),
-    ]
-    for pattern in patterns:
-        for match in pattern.finditer(original_name):
-            date_text = normalize_date(int(match.group(1)), int(match.group(2)))
-            if date_text:
-                found.append(date_text)
-                sources.append("outer_folder_name_only")
+    # Exclude explicit quantities before trying date formats (e.g. 4单-1001个).
+    text = re.sub(r"\d+\s*(?:订单|单|个|件)", " ", original_name)
+    # A sequence prefix can look like the month in "1-05-07". Only drop it when
+    # a complete separated date follows, never from bare "05-07" or a date range.
+    text = re.sub(
+        r"^(?!20\d{2}-)\d+-(?=(?:0?[1-9]|1[0-2])[-.](?:0?[1-9]|[12]\d|3[01])(?!\d|[-.]\d{1,2}(?!\d)))",
+        "", text,
+    )
+    date_pattern = re.compile(
+        r"(?<!\d)(?:"
+        r"20\d{2}[-.]?(0[1-9]|1[0-2])[-.]?([0-2]\d|3[01])"
+        r"|(0?[1-9]|1[0-2])[-.](0?[1-9]|[12]\d|3[01])"
+        r"|(0[1-9]|1[0-2])([0-2]\d|3[01])"
+        r")(?!\d)"
+    )
+    for match in date_pattern.finditer(text):
+        month, day = [int(part) for part in match.groups() if part is not None]
+        date_text = normalize_date(month, day)
+        if date_text:
+            found.append(date_text)
+            sources.append("outer_folder_name_only")
     unique = sorted(set(found), key=lambda d: (int(d[:2]), int(d[2:])))
     if not unique:
         return [], unknown, []
@@ -1641,6 +1624,7 @@ def build_plan(
         total=scan_total,
         message=f"发现 {len(root_archives) + len(root_folders)} 个顶层项目",
     )
+    reserved = set()
     for archive in root_archives:
         scan_current += 1
         emit_progress(
@@ -1654,6 +1638,7 @@ def build_plan(
         temp = WorkItem("archive", archive.stem, root / archive.stem, root, archive_path=archive)
         if not tool:
             temp.skip_reason = error
+            temp.plan_failed = True
             if log_dry_run:
                 log_item(log_path, mode, "plan_extract", temp, status="failed", error_message=error, source_path=archive)
             items.append(temp)
@@ -1661,6 +1646,7 @@ def build_plan(
         ok, entries, list_error = run_archive_list(tool, archive)
         if not ok:
             temp.skip_reason = f"压缩包列表读取失败：{list_error}"
+            temp.plan_failed = True
             if log_dry_run:
                 log_item(log_path, mode, "plan_extract", temp, status="failed", error_message=temp.skip_reason, source_path=archive)
             items.append(temp)
@@ -1679,8 +1665,19 @@ def build_plan(
             created_time=stat.st_ctime,
             modified_time=stat.st_mtime,
         )
-        if item.current_path.exists():
+        item.skip_reason = processed_reason(outer, config)
+        if not entries or not outer or outer in (".", "..") or Path(outer).name != outer:
+            item.skip_reason = "压缩包为空或外层目录名无效。"
+            item.plan_failed = True
+        elif not item.skip_reason and item.current_path.exists():
             item.skip_reason = "解压目标文件夹已存在，跳过该压缩包；如需处理，会作为现有文件夹单独扫描。"
+        if not item.skip_reason:
+            # Keep detection based on the original outer name, even for repeated names.
+            copy_index = 0
+            while item.current_path in reserved or item.current_path.exists():
+                copy_index += 1
+                item.current_path = root / f"{outer} ({copy_index})"
+            reserved.add(item.current_path)
         items.append(item)
         if log_dry_run:
             log_item(log_path, mode, "plan_extract", item, status="success" if not item.skip_reason else "skipped", error_message=item.skip_reason, source_path=archive, target_path=item.current_path)
@@ -1700,6 +1697,7 @@ def build_plan(
                 scan_and_detect(item, config)
             except Exception as exc:
                 item.skip_reason = f"扫描识别失败：{exc}"
+                item.plan_failed = True
         print_item_diagnostic(item, config)
         if log_dry_run:
             log_item(log_path, mode, "plan_scan", item, status="skipped" if item.skip_reason else "success", error_message=item.skip_reason)
@@ -1801,7 +1799,7 @@ def print_plan(root: Path, config: Dict[str, Any], items: List[WorkItem], groups
         if det.do_not_merge_hits:
             print(f"  强制不合并命中：{', '.join(det.do_not_merge_hits)}")
         if det.quantity_source_label == "fallback":
-            print(f"  说明：外层文件夹名未识别到数量，使用 fallback；未扫描内层文件名和内层文件夹名")
+            print("  说明：外层文件夹名未识别到数量，使用 fallback；未扫描内层文件名和内层文件夹名")
         else:
             print("  说明：未扫描内层文件名和内层文件夹名")
         print(f"  合并判断：{merge_decision}")
@@ -1868,26 +1866,39 @@ def print_plan(root: Path, config: Dict[str, Any], items: List[WorkItem], groups
 def run_extract(item: WorkItem) -> Tuple[bool, str]:
     if not item.archive_path or not item.archive_tool or not item.extract_destination:
         return False, "缺少压缩包或解压工具信息。"
-    item.extract_destination.mkdir(parents=True, exist_ok=True)
-    command = [str(item.archive_tool), "x", "-ibck", "-o-", str(item.archive_path), str(item.extract_destination) + os.sep]
+    if item.current_path.exists() or item.current_path.parent != item.root:
+        return False, "解压目标路径无效或已存在。"
     try:
-        proc = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800)
+        with tempfile.TemporaryDirectory(dir=item.root, prefix=".organizer-extract-") as temp:
+            staging = Path(temp)
+            contains_outer = item.extract_destination == item.archive_path.parent
+            payload = staging / item.original_name if contains_outer else staging / "payload"
+            destination = staging if contains_outer else payload
+            destination.mkdir(exist_ok=True)
+            command = [
+                str(item.archive_tool), "x", "-ibck", "-o-", "-p-",
+                str(item.archive_path), str(destination) + os.sep,
+            ]
+            proc = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800)
+            if proc.returncode != 0:
+                error = ((proc.stdout or "") + (proc.stderr or "")).strip()
+                return False, error or f"解压工具退出码 {proc.returncode}"
+            if not payload.is_dir() or payload.resolve() != payload or list(staging.iterdir()) != [payload]:
+                return False, "解压结果与预览中的外层目录不一致。"
+            if item.current_path.exists():
+                return False, "解压目标在执行期间出现，已停止处理该压缩包。"
+            payload.rename(item.current_path)
     except Exception as exc:
         return False, str(exc)
-    if proc.returncode != 0:
-        return False, ((proc.stdout or "") + (proc.stderr or "")).strip()
-    if not item.current_path.exists():
-        return False, f"解压后未找到预期外层文件夹：{item.current_path}"
     return True, ""
 
 
 def ensure_archive_extracted(item: WorkItem, log_path: Path) -> bool:
     if item.source_type != "archive":
-        return item.current_path.exists()
-    if item.current_path.exists():
-        log_item(log_path, "apply", "extract", item, status="skipped", error_message="目标已存在，未重复解压。", source_path=item.archive_path, target_path=item.current_path)
-        return True
+        return item.current_path.is_dir() and item.current_path.resolve() == item.current_path.absolute()
     ok, error = run_extract(item)
+    if not ok:
+        item.skip_reason = error
     log_item(log_path, "apply", "extract", item, status="success" if ok else "failed", error_message=error, source_path=item.archive_path, target_path=item.current_path)
     return ok
 
@@ -1902,7 +1913,22 @@ def next_available_path(path: Path) -> Path:
     raise RuntimeError(f"无法生成不冲突的路径：{path}")
 
 
-def add_folder_to_zip(folder: Path, zip_path: Path) -> None:
+def add_folder_to_zip(folder: Path, zip_path: Path) -> Tuple[int, int, int]:
+    # Only remove our own staging area. Never unlink a competing publisher's file.
+    with tempfile.TemporaryDirectory(dir=zip_path.parent, prefix=".organizer-zip-") as temp:
+        staged = Path(temp) / "output.zip"
+        write_folder_zip(folder, staged)
+        revision = log_revision(staged)
+        if revision is None:
+            raise OSError("未能生成临时压缩包。")
+        if os.name == "nt":
+            staged.rename(zip_path)  # Windows refuses to replace an existing name.
+        else:
+            os.link(staged, zip_path)
+        return revision
+
+
+def write_folder_zip(folder: Path, zip_path: Path) -> None:
     with zipfile.ZipFile(zip_path, "x", compression=zipfile.ZIP_DEFLATED) as zf:
         has_entries = False
         for path in sorted(folder.rglob("*"), key=lambda p: str(p).casefold()):
@@ -1952,11 +1978,13 @@ def compress_groups(
             emit_progress(progress_callback, "compress", current=index + 1, total=len(groups), message=group.final_name)
             continue
         try:
-            add_folder_to_zip(group.target_path, zip_path)
+            published = add_folder_to_zip(group.target_path, zip_path)
             try:
                 append_run_operation(run_log_path, run_log_data, run, make_operation("archive_create", target_after=zip_path))
             except RunLogWriteError as save_exc:
                 try:
+                    if published is None or log_revision(zip_path) != published:
+                        raise OSError("压缩包已变化，保留现场。")
                     zip_path.unlink()
                 except OSError as rollback_exc:
                     message = f"{save_exc}；删除未记录 zip 失败：{rollback_exc}"
@@ -1969,12 +1997,12 @@ def compress_groups(
             print(f"完成压缩：{zip_path.name}")
         except RunLogWriteError:
             raise
+        except FileExistsError:
+            log_group_zip(log_path, "apply", "zip", group, status="skipped", error_message="同名 zip 已存在，未覆盖。")
+            if compression_status is not None:
+                compression_status[key] = "压缩包冲突"
+            print(f"跳过压缩：同名 zip 已存在 -> {zip_path}")
         except Exception as exc:
-            if zip_path.exists():
-                try:
-                    zip_path.unlink()
-                except OSError:
-                    pass
             log_group_zip(log_path, "apply", "zip", group, status="failed", error_message=str(exc))
             if compression_status is not None:
                 compression_status[key] = f"压缩失败：{exc}"
@@ -1982,6 +2010,14 @@ def compress_groups(
             failed_count += 1
         emit_progress(progress_callback, "compress", current=index + 1, total=len(groups), message=group.final_name)
     return failed_count
+
+
+def move_without_overwrite(source: Path, target: Path) -> None:
+    """All organizer moves are within one root. Do not fall back to copy/delete or nesting."""
+    if os.path.lexists(target):
+        raise FileExistsError(f"目标路径已存在，未覆盖：{target}")
+    # Windows rename fails even if a directory appears between the check and the move.
+    source.rename(target)
 
 
 def apply_plan(
@@ -1998,8 +2034,9 @@ def apply_plan(
     for index, group in enumerate(groups):
         result_id = history_result_id(index)
         try:
-            if group.target_path.exists():
+            if group_target_conflicts(group):
                 reason = "目标目录已存在，按 conflict.target_exists=skip 跳过。"
+                group.apply_error = reason
                 for item in group.items:
                     log_item(log_path, "apply", "skip", item, group=group, status="skipped", error_message=reason)
                 update_history_result(run_log_path, run_log_data, run, result_id, "skipped", reason)
@@ -2007,7 +2044,7 @@ def apply_plan(
                 continue
             for item in group.items:
                 if not ensure_archive_extracted(item, log_path):
-                    raise RuntimeError(f"来源准备失败：{item.original_name}")
+                    raise RuntimeError(f"来源准备失败：{item.original_name} {item.skip_reason}")
             if group.is_merge:
                 group.target_path.mkdir(parents=False, exist_ok=False)
                 try:
@@ -2024,7 +2061,7 @@ def apply_plan(
                 for item_index, item in enumerate(group.items):
                     destination = next_available_path(group.target_path / item.inner_name)
                     source_before = item.current_path
-                    shutil.move(str(item.current_path), str(destination))
+                    move_without_overwrite(item.current_path, destination)
                     is_last_operation = item_index == len(group.items) - 1
                     previous_result = None
                     if is_last_operation:
@@ -2042,7 +2079,7 @@ def apply_plan(
                         if previous_result is not None:
                             set_history_result(run, result_id, previous_result[0], previous_result[1])
                         try:
-                            shutil.move(str(destination), str(source_before))
+                            move_without_overwrite(destination, source_before)
                         except Exception as rollback_exc:
                             message = f"{save_exc}；回滚移动失败：{rollback_exc}"
                             log_item(
@@ -2058,6 +2095,7 @@ def apply_plan(
                             )
                             raise RunLogWriteError(message) from save_exc
                         raise
+                    item.applied = True
                     log_item(log_path, "apply", "move", item, group=group, source_path=source_before, target_path=destination)
                     log_item(log_path, "apply", "merge", item, group=group, source_path=destination, target_path=group.target_path)
                 print(f"完成合并：{group.final_name}")
@@ -2071,7 +2109,7 @@ def apply_plan(
                     update_history_result(run_log_path, run_log_data, run, result_id, "success")
                     continue
                 source_before = item.current_path
-                item.current_path.rename(group.target_path)
+                move_without_overwrite(item.current_path, group.target_path)
                 result = find_history_result(run, result_id)
                 previous_result = (result.get("status", ""), result.get("error_reason", ""))
                 set_history_result(run, result_id, "success")
@@ -2085,7 +2123,7 @@ def apply_plan(
                 except RunLogWriteError as save_exc:
                     set_history_result(run, result_id, previous_result[0], previous_result[1])
                     try:
-                        shutil.move(str(group.target_path), str(source_before))
+                        move_without_overwrite(group.target_path, source_before)
                     except Exception as rollback_exc:
                         message = f"{save_exc}；回滚移动失败：{rollback_exc}"
                         log_item(
@@ -2101,6 +2139,7 @@ def apply_plan(
                         )
                         raise RunLogWriteError(message) from save_exc
                     raise
+                item.applied = True
                 log_item(log_path, "apply", "rename", item, group=group, source_path=source_before, target_path=group.target_path)
                 print(f"完成重命名：{item.original_name} -> {group.final_name}")
                 completed_groups.append(group)
@@ -2109,8 +2148,10 @@ def apply_plan(
         except Exception as exc:
             failed_count += 1
             reason = str(exc)
+            group.apply_error = reason
             for item in group.items:
-                log_item(log_path, "apply", "skip", item, group=group, status="failed", error_message=reason)
+                if not item.applied:
+                    log_item(log_path, "apply", "skip", item, group=group, status="failed", error_message=reason)
             update_history_result(run_log_path, run_log_data, run, result_id, "failed", reason)
             print(f"错误：{group.final_name} 执行失败，已跳过。原因：{reason}")
         finally:
@@ -2125,22 +2166,106 @@ def apply_plan(
 
 
 def find_last_undoable_run(data: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
-    root_text = absolute_text(root)
+    root = root.resolve()
     for run in reversed(data.get("runs", [])):
-        if not isinstance(run, dict):
+        if not isinstance(run, dict) or run.get("mode", "apply") not in ("apply", "dry-run", "undo-last"):
+            raise ValueError("日志中有无法识别的批次，不能安全选择撤销目标。")
+        if not is_apply_run(run):
             continue
-        if run.get("mode", "apply") != "apply":
-            continue
-        if run.get("root") != root_text:
-            continue
+        if not isinstance(run.get("root"), str) or not Path(run["root"]).is_absolute():
+            raise ValueError("日志中的根目录无效。")
+        if Path(run["root"]).resolve() != root:
+            raise ValueError("记录的根目录与当前目录不一致，已停止撤销。")
+        if not isinstance(run.get("undone", False), bool) or run.get("status") not in (
+            "running", "failed", "partial", "success"
+        ):
+            raise ValueError("批次状态无效。")
+        if run.get("undo_status", "") not in ("", "failed", "partial", "success"):
+            raise ValueError("撤销状态无效，不能跳过该批次。")
         if run.get("undone") is True:
-            continue
+            # v2.6.0 consumed failed attempts. A partial legacy attempt lacks checkpoints.
+            if run.get("undo_status") == "partial":
+                raise ValueError("旧版记录存在未完成的部分撤销，缺少逐步进度，请先核对日志。")
+            if run.get("undo_status") != "failed":
+                if run.get("undo_status") != "success":
+                    raise ValueError("已撤销批次缺少成功状态，请核对日志。")
+                continue
         if run.get("status") not in UNDOABLE_RUN_STATUSES:
+            if run.get("operations"):
+                raise ValueError("不完整的批次含有已执行操作，请先核对日志。")
             continue
-        if not isinstance(run.get("operations"), list) or not run.get("operations"):
-            continue
+        if not isinstance(run.get("operations"), list) or not run["operations"]:
+            raise ValueError("可撤销批次缺少操作记录。")
         return run
     return None
+
+
+def validate_undo_operations(run: Dict[str, Any], root: Path) -> None:
+    """Validate the entire batch before printing the plan or moving anything."""
+    root = root.resolve()
+    if not isinstance(run.get("run_id"), str) or not run["run_id"].strip():
+        raise ValueError("批次标识缺失。")
+    created = set()
+    targets = set()
+    sources = set()
+
+    def checked_path(value: Any, field_name: str) -> Path:
+        if not isinstance(value, str) or not Path(value).is_absolute():
+            raise ValueError(f"{field_name} 必须是绝对路径。")
+        path = Path(value)
+        if ".." in path.parts or path.resolve() != path or root not in path.parents:
+            raise ValueError(f"{field_name} 不属于当前根目录或包含重定向路径。")
+        if path.name.casefold() in {RUN_LOG_NAME, "rename_log.csv", ".organizer.lock"}:
+            raise ValueError(f"{field_name} 指向运行日志或锁文件。")
+        return path
+
+    for index, operation in enumerate(run["operations"], 1):
+        if not isinstance(operation, dict) or not isinstance(operation.get("undo_completed", False), bool):
+            raise ValueError(f"第 {index} 项操作格式无效。")
+        action = operation.get("action")
+        if action != "move" and "source_before" in operation:
+            raise ValueError(f"第 {index} 项含有不适用的移回路径。")
+        target = checked_path(operation.get("target_after"), "target_after")
+        if target in targets:
+            raise ValueError(f"第 {index} 项操作目标重复。")
+        targets.add(target)
+        if action == "move":
+            source = checked_path(operation.get("source_before"), "source_before")
+            if source.parent != root or source == target or source in sources:
+                raise ValueError(f"第 {index} 项移回路径不合法。")
+            if target.parent != root and target.parent not in created:
+                raise ValueError(f"第 {index} 项没有对应的合并目录创建记录。")
+            sources.add(source)
+        elif action == "create_dir" and target.parent == root:
+            created.add(target)
+        elif action == "archive_create" and target.parent == root and target.suffix.lower() == ".zip":
+            continue
+        else:
+            raise ValueError(f"第 {index} 项操作未知或路径不完整。")
+
+
+def pending_undo_operations(run: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [op for op in reversed(run["operations"]) if not op.get("undo_completed")]
+
+
+def plan_digest(payload: Any) -> str:
+    engine = Path(__file__).resolve()
+    scripts = [engine, engine.with_name("config_manager.py")]
+    identity = [str(engine), sys.executable, sys.version, [
+        hashlib.sha256(path.read_bytes()).hexdigest() for path in scripts if path.is_file()
+    ]]
+    encoded = json.dumps([identity, payload], sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def undo_preview(root: Path, run: Dict[str, Any]) -> Dict[str, Any]:
+    operations = pending_undo_operations(run)
+    return {
+        "root": str(root), "run_id": run["run_id"], "time": run.get("time", ""),
+        "moves": sum(op["action"] == "move" for op in operations),
+        "directories": sum(op["action"] == "create_dir" for op in operations),
+        "token": plan_digest(["undo", root, run]),
+    }
 
 
 def print_undo_plan(run: Dict[str, Any], log_path: Path) -> None:
@@ -2150,7 +2275,7 @@ def print_undo_plan(run: Dict[str, Any], log_path: Path) -> None:
     print(f"原始状态：{run.get('status', '')}")
     print(f"根目录：{run.get('root', '')}")
     print("\n将按记录倒序处理：")
-    for operation in reversed(run.get("operations", [])):
+    for operation in pending_undo_operations(run):
         action = operation.get("action", "")
         source = Path(operation["source_before"]) if operation.get("source_before") else None
         target = Path(operation["target_after"]) if operation.get("target_after") else None
@@ -2186,7 +2311,7 @@ def undo_move(source_before: Path, target_after: Path, log_path: Path) -> Tuple[
         print(f"跳过移回：{message} {source_before.parent}")
         return 0, 1
     try:
-        shutil.move(str(target_after), str(source_before))
+        move_without_overwrite(target_after, source_before)
         log_undo(log_path, "undo_move", source_path=target_after, target_path=source_before)
         print(f"完成移回：{target_after} -> {source_before}")
         return 1, 0
@@ -2235,9 +2360,14 @@ def undo_last(
     run_log_path: Path,
     confirmed: bool = False,
     progress_callback: Optional[ProgressCallback] = None,
+    expected_plan: Optional[str] = None,
+    preview_only: bool = False,
 ) -> int:
     try:
         data = load_run_log(run_log_path)
+        run = find_last_undoable_run(data, root)
+        if run is not None:
+            validate_undo_operations(run, root)
     except Exception as exc:
         message = f"organizer_run_log.json 损坏或无法读取：{exc}"
         log_undo(log_path, "undo_error", status="failed", error_message=message)
@@ -2246,7 +2376,14 @@ def undo_last(
         emit_progress(progress_callback, "complete", message=message, status="failed")
         return 1
 
-    run = find_last_undoable_run(data, root)
+    if preview_only:
+        print(PREVIEW_LINE_PREFIX + json.dumps(undo_preview(root, run) if run else {}, ensure_ascii=False))
+        return 0
+    if expected_plan is not None and (not run or undo_preview(root, run)["token"] != expected_plan):
+        message = "撤销批次或操作已变化，请重新核对后再撤销。"
+        print(message)
+        emit_progress(progress_callback, "complete", message=message, status="failed")
+        return 1
     if run is None:
         log_undo(log_path, "undo_skip", status="skipped", error_message="没有找到可撤销的最近一次 apply run。")
         print("没有找到可撤销的最近一次 apply run。")
@@ -2266,15 +2403,22 @@ def undo_last(
             return 0
         log_confirmation(log_path, "undo-last", "cli_yes")
 
+    if isinstance(data, RunLog) and log_revision(run_log_path) != data.revision:
+        message = "确认期间撤销记录已改变，请重新核对批次。"
+        log_undo(log_path, "undo_error", status="failed", error_message=message)
+        print(message)
+        emit_progress(progress_callback, "complete", message=message, status="failed")
+        return 1
     success_count = 0
     issue_count = 0
-    operations = list(reversed(run.get("operations", [])))
+    operations = pending_undo_operations(run)
     emit_progress(progress_callback, "undo", current=0, total=len(operations), message="准备撤销已记录操作")
     for index, operation in enumerate(operations):
         action = operation.get("action", "")
         target_after = Path(operation["target_after"]) if operation.get("target_after") else None
         source_before = Path(operation["source_before"]) if operation.get("source_before") else None
         if action == "move" and source_before is not None and target_after is not None:
+            moved_revision = log_revision(target_after)
             successes, issues = undo_move(source_before, target_after, log_path)
             success_count += successes
             issue_count += issues
@@ -2286,11 +2430,31 @@ def undo_last(
             message = "archive_create 第一版撤销不删除 zip；该文件是本次生成产物。"
             log_undo(log_path, "undo_skip", status="skipped", error_message=message, source_path=target_after, target_path=target_after)
             print(f"提示：{message} {target_after}")
+            successes = 0
         else:
-            issue_count += 1
-            message = f"未知或不完整操作，跳过：{action}"
-            log_undo(log_path, "undo_skip", status="skipped", error_message=message, source_path=target_after, target_path=source_before)
-            print(f"跳过：{message}")
+            raise ValueError("未通过撤销操作校验。")
+        if successes or action == "archive_create":
+            operation["undo_completed"] = True
+            run["undone"] = False
+            try:
+                safe_write_run_log(run_log_path, data)
+            except RunLogWriteError as exc:
+                message = f"无法记录本步撤销进度，已停止，请核对日志：{exc}"
+                try:
+                    if action == "move":
+                        if moved_revision is None or log_revision(source_before) != moved_revision:
+                            raise OSError("已移回项目又发生变化，未再次移动")
+                        move_without_overwrite(source_before, target_after)
+                        message += "。本步移动已回滚，可重试。"
+                    elif action == "create_dir":
+                        target_after.mkdir(exist_ok=False)
+                        message += "。本步空目录已恢复，可重试。"
+                except OSError as rollback_exc:
+                    message += f"。本步回滚未完成，请人工核对 {target_after} 和 {source_before}，原因 {rollback_exc}"
+                log_undo(log_path, "undo_error", status="failed", error_message=message)
+                print(message)
+                emit_progress(progress_callback, "complete", message=message, status="failed")
+                return 1
         emit_progress(
             progress_callback,
             "undo",
@@ -2306,7 +2470,7 @@ def undo_last(
     else:
         undo_status = "failed"
     try:
-        update_run_undo_status(run_log_path, data, run, True, undo_status)
+        update_run_undo_status(run_log_path, data, run, issue_count == 0, undo_status)
     except RunLogWriteError as exc:
         message = f"无法保存 undo 最终状态：{exc}"
         log_undo(log_path, "undo_error", status="failed", error_message=message)
@@ -2322,7 +2486,58 @@ def undo_last(
         message=f"撤销完成：{undo_status}",
         status=undo_status,
     )
-    return 0
+    return 1 if undo_status == "failed" else 0
+
+
+def preview_rows(items: List[WorkItem], groups: List[PlanGroup]) -> List[Dict[str, str]]:
+    group_by_item = {id(item): group for group in groups for item in group.items}
+    rows = []
+    for item in sorted(items, key=lambda current: current.sequence_number or 999999):
+        det = item.detection
+        group = group_by_item.get(id(item))
+        reason = item.skip_reason
+        status = "skipped" if reason or not group else "planned"
+        if group and group_target_conflicts(group):
+            status = "conflict"
+            reason = "目标目录已存在，执行时跳过。"
+        if status != "planned":
+            action = "跳过"
+        elif group.is_merge:
+            action = "合并"
+        elif item.current_path == group.target_path:
+            action = "保持"
+        else:
+            action = "重命名"
+        rows.append({
+            "sequence": str(item.sequence_number or ""),
+            "original_name": item.original_name,
+            "detected_date": det.date_label,
+            "detected_category": det.category,
+            "matched_keyword": det.matched_keyword,
+            "orders": str(det.orders or ""),
+            "quantity": str(det.quantity or ""),
+            "action": action,
+            "target_name": group.final_name if group else "",
+            "status": status,
+            "reason": reason,
+        })
+    return rows
+
+
+def apply_plan_digest(
+    root: Path, config_path: Path, config: Dict[str, Any], items: List[WorkItem], groups: List[PlanGroup]
+) -> str:
+    # Only top-level sources and the effective plan participate. A preview's own
+    # logs and report must not invalidate it, nor may internal names affect detection.
+    sources = []
+    for item in items:
+        source = item.archive_path or item.current_path
+        sources.append((
+            source, log_revision(source), item.current_path, item.inner_name, item.archive_tool,
+            item.sequence_number, item.final_path, item.skip_reason,
+        ))
+    targets = [(group.target_path, group_target_conflicts(group)) for group in groups]
+    return plan_digest(["apply", root, config_path, config, sources, targets])
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -2334,6 +2549,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--undo-last", action="store_true", help="撤销最近一次成功或部分成功的 apply 运行")
     parser.add_argument("--archive", action="store_true", help="apply 成功后压缩最终文件夹")
     parser.add_argument("--yes", action="store_true", help="已确认执行 apply 或 undo-last，跳过命令行 YES 输入")
+    parser.add_argument("--preview-json", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--preview-undo", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--expect-plan", help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
 
@@ -2349,7 +2567,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     emit_progress(progress_callback, "validate", message="正在验证路径、模式与配置")
     root = Path(args.root).expanduser().resolve()
     config_path = Path(args.config).expanduser().resolve()
-    mode_count = sum(1 for enabled in (args.dry_run, args.apply, args.undo_last) if enabled)
+    mode_count = sum(1 for enabled in (args.dry_run, args.apply, args.undo_last, args.preview_undo) if enabled)
+    if (args.preview_json and not args.dry_run) or (args.expect_plan is not None and not (args.apply or args.undo_last)):
+        print("错误：预览或执行校验参数与当前操作不匹配。")
+        return 2
     if mode_count > 1:
         print("错误：--dry-run、--apply 和 --undo-last 不能同时使用。")
         emit_progress(progress_callback, "complete", message="运行模式冲突", status="failed")
@@ -2370,19 +2591,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("错误：--yes 只能与 --apply 或 --undo-last 一起使用")
         emit_progress(progress_callback, "complete", message="--yes 缺少 apply 或 undo-last", status="failed")
         return 2
-    mode = "undo-last" if args.undo_last else ("apply" if args.apply else "dry-run")
-    log_path = root / "rename_log.csv"
-    run_log_path = root / RUN_LOG_NAME
     if not root.exists() or not root.is_dir():
         print(f"错误：root 不是有效目录：{root}")
         emit_progress(progress_callback, "complete", message=f"root 不是有效目录：{root}", status="failed")
         return 2
+    try:
+        with exclusive_file_lock(root / ".organizer.lock"):
+            if args.preview_undo:
+                return undo_last(root, root / "rename_log.csv", root / RUN_LOG_NAME, preview_only=True)
+            return execute_root(args, root, config_path, progress_callback)
+    except OSError as exc:
+        print(f"错误：{exc}")
+        emit_progress(progress_callback, "complete", message=str(exc), status="failed")
+        return 1
+
+
+def execute_root(
+    args: argparse.Namespace, root: Path, config_path: Path, progress_callback: Optional[ProgressCallback]
+) -> int:
+    mode = "undo-last" if args.undo_last else ("apply" if args.apply else "dry-run")
+    log_path = root / "rename_log.csv"
+    run_log_path = root / RUN_LOG_NAME
     if args.undo_last:
         return undo_last(
             root,
             log_path,
             run_log_path,
             confirmed=args.yes,
+            expected_plan=args.expect_plan,
             progress_callback=progress_callback,
         )
     try:
@@ -2403,6 +2639,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             progress_callback=progress_callback,
         )
         print_plan(root, config, items, groups, mode, archive_enabled=args.archive)
+        if args.preview_json or args.expect_plan is not None:
+            token = apply_plan_digest(root, config_path, config, items, groups)
+            if args.expect_plan is not None and args.expect_plan != token:
+                raise ValueError("目录、规则或整理计划已经变化，请重新扫描预览。")
     except Exception as exc:
         write_log(log_path, {"time": now_text(), "mode": mode, "action": "plan_skip" if mode == "dry-run" else "skip", "status": "failed", "error_message": str(exc)})
         print(f"生成计划失败：{exc}")
@@ -2410,7 +2650,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
     if mode == "dry-run":
         emit_progress(progress_callback, "report", message="正在生成 dry-run 报告")
-        safe_write_organize_report(root, items, groups, mode, log_path, archive_enabled=args.archive, config=config)
+        report = safe_write_organize_report(root, items, groups, mode, log_path, archive_enabled=args.archive, config=config)
+        if args.preview_json:
+            print(PREVIEW_LINE_PREFIX + json.dumps({
+                "token": token, "root": str(root), "rows": preview_rows(items, groups),
+                "report": str(report or ""),
+            }, ensure_ascii=False), flush=True)
         print("dry-run 完成：没有解压、移动、重命名、合并或压缩任何文件夹。")
         print(f"日志已写入：{log_path}")
         emit_progress(
@@ -2433,6 +2678,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             emit_progress(progress_callback, "complete", message="用户取消执行", status="cancelled")
             return 0
         log_confirmation(log_path, "apply", "cli_yes")
+    if not groups and not any(item.plan_failed for item in items):
+        for item in items:
+            log_item(log_path, "apply", "skip", item, status="skipped", error_message=item.skip_reason)
+        report = safe_write_organize_report(
+            root, items, groups, mode, log_path, archive_enabled=args.archive, config=config,
+        )
+        print("没有待整理项目，未创建新批次。")
+        emit_progress(progress_callback, "complete", message="没有待整理项目",
+                      status="no_changes", report_path=str(report or ""))
+        return 0
     try:
         run_log_data, run = create_apply_run(root, run_log_path, groups)
     except Exception as exc:
@@ -2480,7 +2735,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         emit_progress(progress_callback, "complete", message=str(exc), status="failed")
         return 1
     emit_progress(progress_callback, "report", message="正在生成整理报告")
-    safe_write_organize_report(
+    report = safe_write_organize_report(
         root,
         items,
         groups,
@@ -2494,7 +2749,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     operation_count = len(run.get("operations", []))
     if operation_count == 0:
         run_status = "failed"
-    elif failed_count:
+    elif failed_count or any(item.plan_failed for item in items):
         run_status = "partial"
     else:
         run_status = "success"
@@ -2524,8 +2779,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         total=len(groups),
         message=f"整理完成：{run_status}",
         status=run_status,
+        report_path=str(report or ""),
     )
-    return 0
+    return 1 if run_status == "failed" else 0
 
 
 if __name__ == "__main__":

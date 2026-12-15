@@ -1,8 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from collections import deque
 import json
 import math
+import os
+import re
+import shutil
+import subprocess
 from pathlib import Path
 import sys
 import threading
@@ -13,6 +18,7 @@ from update_manager import DownloadProgress
 
 SETTINGS_NAME = "launcher_settings.json"
 PROGRESS_LINE_PREFIX = "@@FILE_ORGANIZER_PROGRESS@@ "
+PREVIEW_LINE_PREFIX = "@@FILE_ORGANIZER_PREVIEW@@ "
 Mode = Literal["dry-run", "apply", "undo-last"]
 UpdateStatus = Literal[
     "checking",
@@ -24,6 +30,7 @@ UpdateStatus = Literal[
     "failed",
     "preparing_install",
     "updater_started",
+    "downloaded",
 ]
 VALID_MODES: set[str] = {"dry-run", "apply", "undo-last"}
 VALID_HISTORY_MODES: set[str] = {"apply", "dry-run", "undo-last"}
@@ -124,6 +131,18 @@ class PreviewRow:
 
 
 @dataclass(frozen=True)
+class PreviewPlan:
+    root: Path
+    token: str
+    rows: tuple[PreviewRow, ...] = ()
+    report: Path | None = None
+    run_id: str = ""
+    time: str = ""
+    moves: int = 0
+    directories: int = 0
+
+
+@dataclass(frozen=True)
 class ValidationResult:
     script_path: Path
     root_path: Path
@@ -147,6 +166,7 @@ class OperationProgress:
     total: int | None = None
     message: str = ""
     status: str = "running"
+    report_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -243,7 +263,9 @@ def format_python_command(command: str) -> str:
         or lower_value.endswith(".exe")
     )
     if looks_like_path:
-        return f"& {ps_quote(value)}"
+        return f"& {ps_quote(Path(value).expanduser().resolve())}"
+    if not re.fullmatch(r"[\w.-]+(?:\s+-[\w.-]+)*", value):
+        raise ValueError("请输入 Python 程序路径或命令，如 py -3。")
     return value
 
 
@@ -257,8 +279,12 @@ def default_settings(base_dir: Path | None = None) -> LauncherSettings:
     resolved_base = base_dir if base_dir is not None else app_base_dir()
     default_script = resolved_base / "file_helper.py"
     default_config = resolved_base / "config.default.yaml"
+    bundled = resolved_base / "engine" / "OrganizerRuntime.exe"
+    interpreter = "py" if getattr(sys, "frozen", False) else sys.executable
+    if bundled.is_file():
+        interpreter = str(bundled)
     return LauncherSettings(
-        python_command="py",
+        python_command=interpreter,
         script_path=str(default_script) if default_script.exists() else "",
         root_path="",
         config_path=str(default_config) if default_config.exists() else "",
@@ -299,8 +325,11 @@ def settings_from_dict(data: dict[str, Any], defaults: LauncherSettings) -> Laun
     if data.get("last_python_path") and not data.get("python_command"):
         merged["python_command"] = data["last_python_path"]
 
+    python_command = str(merged["python_command"]).strip()
+    if python_command.lower() in ("py", "py.exe") and not shutil.which(python_command):
+        python_command = defaults.python_command
     return LauncherSettings(
-        python_command=str(merged["python_command"]).strip(),
+        python_command=python_command,
         script_path=clean_path_value(str(merged["script_path"])),
         root_path=clean_path_value(str(merged["root_path"])),
         config_path=clean_path_value(str(merged["config_path"])),
@@ -350,6 +379,8 @@ def build_update_status_text(
     notes: list[str] | None = None,
     error: str = "",
 ) -> str:
+    if status == "downloaded":
+        return "已下载并校验。源码目录保持不变。"
     if status == "verifying":
         return (
             f"正在校验更新文件...\n\n当前版本：{current_version}\n"
@@ -490,6 +521,7 @@ def parse_operation_progress_line(line: str) -> OperationProgress | None:
         total=total,
         message=message,
         status=status,
+        report_path=payload.get("report_path") if isinstance(payload.get("report_path"), str) else None,
     )
 
 
@@ -584,19 +616,15 @@ def find_latest_report(root_path: str | Path, output_dir: str | Path | None = No
     for root in roots:
         if not root.exists() or not root.is_dir():
             continue
-        direct = root / "整理报告.xlsx"
-        if direct.exists() and direct.is_file():
-            candidates.append(direct)
-        logs_report = root / "logs" / "整理报告.xlsx"
-        if logs_report.exists() and logs_report.is_file():
-            candidates.append(logs_report)
         try:
-            candidates.extend(path for path in root.glob("*/整理报告.xlsx") if path.is_file())
+            for pattern in ("整理报告*.xlsx", "*/整理报告*.xlsx"):
+                candidates.extend(
+                    path for path in root.glob(pattern)
+                    if re.fullmatch(r"整理报告(?:-\d{3,})?\.xlsx", path.name) and path.is_file()
+                )
         except OSError:
             continue
-    if not candidates:
-        return None
-    return max(candidates, key=lambda path: path.stat().st_mtime)
+    return max(candidates, key=lambda p: (p.stat().st_mtime_ns, p.stem), default=None)
 
 
 def undo_log_status(root_path: str | Path) -> tuple[bool, str]:
@@ -791,88 +819,76 @@ def read_version(base_dir: str | Path | None = None) -> str:
     return ""
 
 
+def start_engine(command: str, base_dir: Path) -> subprocess.Popen[str]:
+    """Use exactly the same PowerShell, cwd and encoding for both sides of a preview."""
+    powershell_command = (
+        "$ErrorActionPreference='Stop'; "
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+        "$OutputEncoding = [Console]::OutputEncoding; "
+        f"{command}; exit $LASTEXITCODE"
+    )
+    env = {
+        **os.environ,
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1",
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYINSTALLER_RESET_ENVIRONMENT": "1",
+        "FILE_ORGANIZER_PROGRESS": "jsonl",
+    }
+    return subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-Command", powershell_command],
+        cwd=base_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
+    )
+
+
+def run_preview(
+    settings: LauncherSettings, progress_callback: Callable[[OperationProgress], None] | None = None
+) -> PreviewPlan:
+    """Read the selected engine's plan. Never execute an unverified apply as a preview."""
+    undo = settings.mode == "undo-last"
+    settings = replace(settings, mode="undo-last" if undo else "dry-run",
+                       archive_enabled=False, open_result_folder=False)
+    command = build_command(settings, preview_only=True)
+    tail: deque[str] = deque(maxlen=4)
+    payload = None
+    with start_engine(command, app_base_dir()) as process:
+        assert process.stdout is not None
+        for line in process.stdout:
+            if line.startswith(PREVIEW_LINE_PREFIX):
+                payload = json.loads(line[len(PREVIEW_LINE_PREFIX):])
+            elif (event := parse_operation_progress_line(line)) is not None:
+                if progress_callback:
+                    progress_callback(event)
+            elif line.strip():
+                tail.append(line.strip())
+        code = process.wait()
+    if code != 0 or not isinstance(payload, dict):
+        detail = " ".join(tail)[-480:]
+        raise ValueError(f"无法取得预览，请检查 Python、脚本版本和配置。{detail}")
+    if undo and not payload:
+        raise ValueError("没有可撤销的整理记录。")
+    root = Path(clean_path_value(settings.root_path)).expanduser().resolve()
+    if Path(payload.get("root", "")) != root or not re.fullmatch(r"[0-9a-f]{64}", payload.get("token", "")):
+        raise ValueError("预览返回的目录或校验信息不匹配。")
+    if undo:
+        return PreviewPlan(root, payload["token"], run_id=payload["run_id"], time=payload["time"],
+                           moves=payload["moves"], directories=payload["directories"])
+    report = Path(payload["report"]) if payload.get("report") else None
+    return PreviewPlan(root, payload["token"], tuple(PreviewRow(**row) for row in payload["rows"]), report)
+
+
 def build_preview_rows(
     root_path: str | Path,
     config_path: str | Path | None = None,
     progress_callback: Callable[[dict[str, object]], None] | None = None,
 ) -> list[PreviewRow]:
-    from file_helper import (
-        build_plan,
-        emit_progress,
-        load_config,
-        safe_write_organize_report,
-        validate_config,
-    )
-
-    root = Path(root_path).expanduser().resolve()
-    if not root.exists() or not root.is_dir():
-        raise ValueError(f"root 不是有效目录：{root}")
-    config_file = Path(config_path).expanduser().resolve() if config_path else app_base_dir() / "config.default.yaml"
-    emit_progress(progress_callback, "validate", message="正在验证路径与配置")
-    config = load_config(config_file)
-    validate_config(config)
-    log_path = root / "rename_log.csv"
-    items, groups = build_plan(
-        root,
-        config,
-        "dry-run",
-        log_path,
-        archive_enabled=False,
-        progress_callback=progress_callback,
-    )
-    group_by_item = {id(item): group for group in groups for item in group.items}
-    rows: list[PreviewRow] = []
-    for item in sorted(items, key=lambda current: current.sequence_number or 999999):
-        det = item.detection
-        group = group_by_item.get(id(item))
-        reason = item.skip_reason
-        status = "skipped" if item.skip_reason else "planned"
-        target_name = group.final_name if group else ""
-        if group and group.target_path.exists() and group.target_path != item.current_path:
-            status = "conflict"
-            reason = "目标目录已存在，apply 会按 skip 处理。"
-        if item.skip_reason:
-            action = "跳过"
-        elif group and group.is_merge:
-            action = "合并"
-        elif group and item.current_path == group.target_path:
-            action = "保持"
-        else:
-            action = "重命名"
-        rows.append(
-            PreviewRow(
-                sequence=str(item.sequence_number or ""),
-                original_name=item.original_name,
-                detected_date=det.date_label,
-                detected_category=det.category,
-                matched_keyword=det.matched_keyword,
-                orders=str(det.orders or ""),
-                quantity=str(det.quantity or ""),
-                action=action,
-                target_name=target_name,
-                status=status,
-                reason=reason,
-            )
-        )
-    emit_progress(progress_callback, "report", message="正在生成扫描预览报告")
-    safe_write_organize_report(
-        root,
-        items,
-        groups,
-        "dry-run",
-        log_path,
-        archive_enabled=False,
-        config=config,
-    )
-    emit_progress(
-        progress_callback,
-        "complete",
-        current=len(rows),
-        total=len(rows),
-        message=f"扫描预览完成，共 {len(rows)} 项",
-        status="success",
-    )
-    return rows
+    settings = replace(default_settings(), root_path=str(root_path), config_path=str(config_path or ""))
+    callback = (lambda event: progress_callback(vars(event))) if progress_callback else None
+    return list(run_preview(settings, callback).rows)
 
 
 def validate_paths(settings: LauncherSettings) -> tuple[ValidationResult | None, str | None]:
@@ -882,14 +898,14 @@ def validate_paths(settings: LauncherSettings) -> tuple[ValidationResult | None,
     script_value = clean_path_value(settings.script_path)
     if not script_value:
         return None, "file_helper.py 路径不能为空。"
-    script_path = Path(script_value)
+    script_path = Path(script_value).expanduser().resolve()
     if not script_path.exists() or not script_path.is_file():
         return None, f"file_helper.py 不存在：\n{script_path}"
 
     root_value = clean_path_value(settings.root_path)
     if not root_value:
         return None, "要处理的文件夹路径不能为空。"
-    root_path = Path(root_value)
+    root_path = Path(root_value).expanduser().resolve()
     if not root_path.exists() or not root_path.is_dir():
         return None, f"要处理的文件夹不存在：\n{root_path}"
 
@@ -897,14 +913,17 @@ def validate_paths(settings: LauncherSettings) -> tuple[ValidationResult | None,
         return ValidationResult(script_path=script_path, root_path=root_path, config_path=None), None
 
     config_value = clean_path_value(settings.config_path)
-    config_path = Path(config_value) if config_value else None
+    config_path = Path(config_value).expanduser().resolve() if config_value else None
     if config_path is not None and (not config_path.exists() or not config_path.is_file()):
         return None, f"config.yaml 不存在：\n{config_path}"
 
     return ValidationResult(script_path=script_path, root_path=root_path, config_path=config_path), None
 
 
-def build_command(settings: LauncherSettings, include_yes: bool = False) -> str:
+def build_command(
+    settings: LauncherSettings, include_yes: bool = False, *,
+    preview_only: bool = False, expected_plan: str | None = None,
+) -> str:
     mode = coerce_mode(settings.mode)
     normalized = LauncherSettings(
         python_command=settings.python_command,
@@ -928,6 +947,8 @@ def build_command(settings: LauncherSettings, include_yes: bool = False) -> str:
         ps_quote(validated.root_path),
     ]
 
+    if preview_only and (include_yes or mode == "apply"):
+        raise ValueError("预览不能包含确认或真实整理参数。")
     if mode == "apply":
         if validated.config_path is not None:
             parts.extend(["--config", ps_quote(validated.config_path)])
@@ -935,16 +956,23 @@ def build_command(settings: LauncherSettings, include_yes: bool = False) -> str:
         if normalized.archive_enabled:
             parts.append("--archive")
     elif mode == "undo-last":
-        parts.append("--undo-last")
+        parts.append("--preview-undo" if preview_only else "--undo-last")
     else:
         if validated.config_path is not None:
             parts.extend(["--config", ps_quote(validated.config_path)])
         parts.append("--dry-run")
+        if preview_only:
+            parts.append("--preview-json")
 
     if include_yes and mode in {"apply", "undo-last"}:
         parts.append("--yes")
 
+    if expected_plan is not None:
+        if not include_yes or mode not in {"apply", "undo-last"} or not re.fullmatch(r"[0-9a-f]{64}", expected_plan):
+            raise ValueError("整理计划校验信息无效，请重新预览。")
+        parts.extend(["--expect-plan", expected_plan])
+
     command = " ".join(parts)
-    if normalized.open_result_folder:
+    if normalized.open_result_folder and not preview_only:
         command += f"; if ($LASTEXITCODE -eq 0) {{ Start-Process -FilePath {ps_quote(validated.root_path)} }}"
     return command

@@ -2,7 +2,6 @@ import copy
 import csv
 import contextlib
 import io
-import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -433,6 +432,24 @@ class FileHelperCoreTests(unittest.TestCase):
         self.assertEqual(label, "0603")
         self.assertEqual(sources, ["outer_folder_name_only"])
 
+    def test_dates_ignore_order_counts_quantities_and_unambiguous_sequence_prefix(self):
+        cases = {
+            "0507-刀叉-4单-1001个": "0507",
+            "刀叉-1001订单 1020件": "未知日期",
+            "1-05-07-军牌钥匙扣-1单-2个": "0507",
+            "22-5.7-刀叉-1单2件": "0507",
+            "5-7-刀叉-1单2件": "0507",
+            "2026-05-07-刀叉-1单2件": "0507",
+            "2026.05.07": "0507",
+            "20260507": "0507",
+            "0501-0505-刀叉-0510单-1001个": "0501-0505",
+            "4.26-5.7-3单-12件": "0426-0507",
+            "05-07-05-12-刀叉": "0507-0512",
+        }
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(detect_dates(name, "未知日期")[1], expected)
+
     def test_detection_uses_outer_folder_name_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -700,11 +717,18 @@ class FileHelperCoreTests(unittest.TestCase):
             run_log_path = root / RUN_LOG_NAME
             data, run = create_apply_run(root, run_log_path, [group])
 
+            move = file_helper.move_without_overwrite
+
+            def fail_only_on_rollback(current, destination):
+                if destination == source:
+                    raise OSError("rollback failed")
+                move(current, destination)
+
             with patch(
                 "file_helper.safe_write_run_log",
                 side_effect=file_helper.RunLogWriteError("save failed"),
             ):
-                with patch("file_helper.shutil.move", side_effect=OSError("rollback failed")):
+                with patch("file_helper.move_without_overwrite", side_effect=fail_only_on_rollback):
                     with self.assertRaises(file_helper.RunLogWriteError) as raised:
                         apply_plan(
                             [group],
@@ -909,11 +933,11 @@ class FileHelperCoreTests(unittest.TestCase):
 
             result = undo_last(root, root / "rename_log.csv", run_log_path, confirmed=True)
 
-            self.assertEqual(result, 0)
+            self.assertEqual(result, 1)
             self.assertTrue(source_before.exists())
             self.assertTrue(target_after.exists())
             data = load_run_log(run_log_path)
-            self.assertTrue(data["runs"][0]["undone"])
+            self.assertFalse(data["runs"][0]["undone"])
             self.assertEqual(data["runs"][0]["undo_status"], "failed")
             rows = read_log_rows(root / "rename_log.csv")
             self.assertTrue(any("回退目标已存在" in row["error_message"] for row in rows))
@@ -1162,8 +1186,6 @@ fallback:
     def test_test_name_outputs_detection_and_longest_keyword(self):
         with tempfile.TemporaryDirectory() as tmp:
             config_path = Path(tmp) / "config.yaml"
-            config_path.write_text("categories: {}\n", encoding="utf-8")
-            config = test_config()
             # Use the real loader path by writing the focused config with PyYAML-compatible text.
             config_path = write_config(
                 config_path,

@@ -1,4 +1,8 @@
 from pathlib import Path
+from dataclasses import replace
+import contextlib
+import shutil
+import sys
 import json
 import os
 import tempfile
@@ -961,6 +965,65 @@ class LauncherCoreTests(unittest.TestCase):
             self.assertEqual(rows[0].status, "planned")
             self.assertTrue(original.exists())
             self.assertFalse((root / f"1-{original.name}").exists())
+
+    def test_numbered_reports_win_even_on_identical_timestamp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("整理报告.xlsx", "整理报告-001.xlsx", "整理报告-002.xlsx", "整理报告-客户.xlsx"):
+                path = root / name
+                path.touch()
+                os.utime(path, (100, 100))
+            self.assertEqual(find_latest_report(root), root / "整理报告-002.xlsx")
+
+    @unittest.skipUnless(os.name == "nt", "需要 Windows PowerShell")
+    def test_relative_paths_use_selected_engine_for_preview_apply_and_undo(self):
+        with tempfile.TemporaryDirectory(prefix="路径 空格 '") as tmp:
+            base = Path(tmp)
+            app = Path(launcher_core.__file__).parent
+            for name in ("file_helper.py", "config_manager.py", "config.default.yaml"):
+                shutil.copy2(app / name, base / name)
+            root = base / "orders"
+            source = root / "0507-刀叉-4单-1001个"
+            source.mkdir(parents=True)
+            script = base / "file_helper.py"
+            # A different external core must be reflected on both sides of confirmation.
+            script.write_text(script.read_text(encoding="utf-8").replace(
+                "return safe_folder_name(template.format(**values))",
+                'return "external-" + safe_folder_name(template.format(**values))',
+            ), encoding="utf-8")
+            settings = LauncherSettings(sys.executable, "file_helper.py", "orders",
+                                        "config.default.yaml", "dry-run", False, False)
+
+            def execute(settings, token, exit_code):
+                command = build_command(settings, include_yes=True, expected_plan=token)
+                self.assertIn(str(root).replace("'", "''"), command)
+                with launcher_core.start_engine(command, app) as proc:
+                    output, _ = proc.communicate(timeout=30)
+                    self.assertEqual(proc.returncode, exit_code, output)
+                return [event for line in output.splitlines()
+                        if (event := parse_operation_progress_line(line)) is not None][-1]
+
+            with contextlib.chdir(base):
+                preview = launcher_core.run_preview(settings)
+                self.assertTrue(preview.rows[0].target_name.startswith("external-"))
+                self.assertTrue(source.exists())
+                self.assertEqual(preview.report, root / "整理报告.xlsx")
+                apply = replace(settings, mode="apply")
+                script.write_text(script.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
+                failure = execute(apply, preview.token, 1)
+                self.assertEqual(failure.status, "failed")
+                self.assertTrue(source.exists())
+                preview = launcher_core.run_preview(settings)
+                event = execute(apply, preview.token, 0)
+                self.assertEqual(event.status, "success")
+                self.assertEqual(Path(event.report_path), root / "整理报告-002.xlsx")
+                self.assertTrue((root / preview.rows[0].target_name).exists())
+                undo = replace(settings, mode="undo-last")
+                batch = launcher_core.run_preview(undo)
+                self.assertTrue(batch.run_id)
+                self.assertEqual(batch.moves, 1)
+                self.assertEqual(execute(undo, batch.token, 0).status, "success")
+                self.assertTrue(source.exists())
 
     def test_read_version_returns_first_version_number(self):
         with tempfile.TemporaryDirectory() as tmp:

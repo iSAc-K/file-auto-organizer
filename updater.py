@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import queue
 import shutil
@@ -16,6 +18,11 @@ from typing import Callable, Literal
 
 import customtkinter as ctk
 
+from config_manager import (
+    CONFIG_LOCK, FACTORY_RULES, config_revision, exclusive_file_lock,
+    load_user_config, merge_user_config, parse_rule_document,
+)
+
 
 COLOR_CANVAS = "#F2F0E9"
 COLOR_SURFACE_ALT = "#E9E6DD"
@@ -30,7 +37,15 @@ COLOR_DANGER_SOFT = "#F1DFDB"
 ANIMATION_FRAME_MS = 16
 
 
+RULE_BACKUPS = ".organizer-rule-backups"
+DEFAULT_RULES = "config.default.yaml"
+DEFAULT_HASH = "config.default.sha256"
 PRESERVED_NAMES = {
+    CONFIG_LOCK,
+    RULE_BACKUPS,
+    "config.yaml",
+    "config.yml",
+    "user_config.yml",
     "user_config.yaml",
     "launcher_settings.json",
     "rename_log.csv",
@@ -66,12 +81,121 @@ def _safe_members(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
     members = archive.infolist()
     for member in members:
         path = Path(member.filename.replace("\\", "/"))
-        if path.is_absolute() or ".." in path.parts:
+        if path.anchor or ".." in path.parts or any(part.endswith((" ", ".")) for part in path.parts):
             raise ValueError(f"更新包包含不安全路径：{member.filename}")
     return members
 
 
+def _backup_rules(install_dir: Path) -> None:
+    rules = [
+        path for path in install_dir.iterdir()
+        if path.is_file() and (path.suffix.lower() in (".yaml", ".yml") or path.name == "launcher_settings.json")
+    ]
+    if not rules:
+        return
+    parent = install_dir / RULE_BACKUPS
+    parent.mkdir(exist_ok=True)
+    snapshot = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=parent))
+    for path in rules:
+        shutil.copy2(path, snapshot / path.name)
+
+
+def _can_replace_defaults(install_dir: Path, incoming: Path) -> bool:
+    current = install_dir / DEFAULT_RULES
+    if current.exists():
+        old_hash = hashlib.sha256(current.read_bytes()).hexdigest()
+        if old_hash == hashlib.sha256(incoming.read_bytes()).hexdigest():
+            return False
+        # A missing baseline may mean a legacy installation with hand-edited rules.
+        baseline = install_dir / DEFAULT_HASH
+        if baseline.is_file():
+            if baseline.read_bytes().strip() != old_hash.encode("ascii"):
+                return False
+        else:
+            # Old installers only copy the factory template, never active YAML files.
+            previous_template = install_dir / FACTORY_RULES
+            if not previous_template.is_file() or previous_template.read_bytes() != current.read_bytes():
+                return False
+    official = parse_rule_document(incoming.read_text(encoding="utf-8-sig"))
+    user = load_user_config(install_dir / "user_config.yaml")
+    candidate = merge_user_config(official, user)
+    if current.is_file():
+        previous = merge_user_config(parse_rule_document(current.read_text(encoding="utf-8-sig")), user)
+        for name, rule in user["categories"].items():
+            if not rule.get("enabled", True):
+                continue
+            old = previous["categories"].get(name, {})
+            new = candidate["categories"].get(name, {})
+            if old and (not new or old["merge_enabled"] != new["merge_enabled"]):
+                raise ValueError(f"新规则会改变用户品类 {name} 的合并设置，已停止更新。")
+            if old and name not in official.get("categories", {}) and not rule.get("custom", False):
+                raise ValueError(f"新版缺少已自定义的官方品类 {name}，已停止更新。")
+    return True
+
+
+def _update_sources(source_root: Path, install_dir: Path) -> list[Path]:
+    settings = install_dir / "launcher_settings.json"
+    selected = None
+    if settings.is_file():
+        try:
+            data = json.loads(settings.read_text(encoding="utf-8-sig"))
+            value = data.get("config_path") or data.get("last_config_path")
+            if isinstance(value, str) and value:
+                selected = (install_dir / value).resolve()
+        except (ValueError, OSError, AttributeError):
+            pass  # Preserve unreadable settings and all existing custom rule files.
+    incoming = source_root / DEFAULT_RULES
+    factory = source_root / FACTORY_RULES
+    if not incoming.exists() and factory.is_file():
+        incoming.write_bytes(factory.read_bytes())
+    # Generate the baseline ourselves. Never trust a digest supplied by a package.
+    refresh_hash = False
+    if incoming.is_file():
+        current = install_dir / DEFAULT_RULES
+        refresh_hash = current.is_file() and current.read_bytes() == incoming.read_bytes()
+        if not refresh_hash:
+            refresh_hash = _can_replace_defaults(install_dir, incoming)
+        if refresh_hash:
+            (source_root / DEFAULT_HASH).write_text(
+                hashlib.sha256(incoming.read_bytes()).hexdigest() + "\n", encoding="ascii",
+            )
+    sources = []
+    for source in sorted(source_root.rglob("*")):
+        relative = source.relative_to(source_root)
+        if not source.is_file() or relative.parts[0].casefold() in PRESERVED_NAMES:
+            continue
+        target = install_dir / relative
+        if target.resolve() != target.absolute():
+            raise ValueError(f"拒绝更新重定向路径：{relative}")
+        if relative == Path(DEFAULT_HASH):
+            if not refresh_hash:
+                continue
+        elif relative == Path(DEFAULT_RULES):
+            if not refresh_hash or (target.is_file() and target.read_bytes() == source.read_bytes()):
+                continue
+        elif target.exists() and (
+            target.resolve() == selected or
+            (relative != FACTORY_RULES and target.suffix.casefold() in {".yaml", ".yml"})
+        ):
+            continue
+        sources.append(source)
+    return sources
+
+
 def apply_update_package(
+    package: Path,
+    install_dir: Path,
+    progress_callback: Callable[[InstallProgress], None] | None = None,
+) -> None:
+    install_dir = install_dir.resolve()
+    if (install_dir / ".git").exists() or (install_dir / "launcher_gui.py").is_file():
+        raise ValueError("不能在源码目录内安装发布包，请将新版解压到独立目录。")
+    install_dir.mkdir(parents=True, exist_ok=True)
+    with exclusive_file_lock(install_dir / CONFIG_LOCK):
+        _install_package(package, install_dir, progress_callback)
+
+
+def _install_package(
     package: Path,
     install_dir: Path,
     progress_callback: Callable[[InstallProgress], None] | None = None,
@@ -99,12 +223,9 @@ def apply_update_package(
             archive.extractall(extract_dir, members)
         children = list(extract_dir.iterdir())
         source_root = children[0] if len(children) == 1 and children[0].is_dir() else extract_dir
-        sources = [
-            source
-            for source in source_root.rglob("*")
-            if source.is_file()
-            and source.relative_to(source_root).parts[0] not in PRESERVED_NAMES
-        ]
+        original_rules = config_revision(install_dir)
+        sources = _update_sources(source_root, install_dir)
+        _backup_rules(install_dir)
         total = len(sources)
         for index, source in enumerate(sources, start=1):
             relative = source.relative_to(source_root)
@@ -118,20 +239,25 @@ def apply_update_package(
             relative = source.relative_to(source_root)
             target = install_dir / relative
             target.parent.mkdir(parents=True, exist_ok=True)
+            if relative == Path(DEFAULT_RULES) and config_revision(install_dir) != original_rules:
+                raise ValueError("安装期间规则已被修改，已停止替换并保留本地规则。")
             replaced.append(relative)
             shutil.copy2(source, target)
             report("installing", index, total, relative)
         report("complete", total, total)
         cleanup_backup = True
-    except ValueError:
-        cleanup_backup = True
-        raise
     except Exception as install_error:
-        rollback_error: Exception | None = None
+        if isinstance(install_error, ValueError) and not replaced:
+            cleanup_backup = True
+            raise
+        errors = []
         rollback_total = len(replaced)
-        try:
-            for index, relative in enumerate(reversed(replaced), start=1):
+        for index, relative in enumerate(reversed(replaced), start=1):
+            try:
                 report("rolling_back", index - 1, rollback_total, relative)
+            except Exception:
+                pass  # UI feedback cannot prevent restoring files.
+            try:
                 target = install_dir / relative
                 backup = backup_dir / relative
                 if backup.exists():
@@ -139,10 +265,14 @@ def apply_update_package(
                     shutil.copy2(backup, target)
                 elif target.exists():
                     target.unlink()
+            except Exception as error:
+                errors.append(f"{relative}：{error}")
+            try:
                 report("rolling_back", index, rollback_total, relative)
-            cleanup_backup = True
-        except Exception as error:
-            rollback_error = error
+            except Exception:
+                pass
+        cleanup_backup = not errors
+        rollback_error = OSError("、".join(errors)) if errors else None
         raise UpdateInstallError(install_error, backup_dir, rollback_error) from install_error
     finally:
         shutil.rmtree(extract_dir, ignore_errors=True)
@@ -151,13 +281,41 @@ def apply_update_package(
 
 
 def wait_for_process(pid: int, timeout: float = 30.0) -> None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    if pid <= 0 or timeout < 0:
+        raise ValueError("主进程编号或超时时间无效。")
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            error = ctypes.get_last_error()
+            if error == 87:  # ERROR_INVALID_PARAMETER: the process is already gone.
+                return
+            raise ctypes.WinError(error)
         try:
-            os.kill(pid, 0)
-        except OSError:
-            return
-        time.sleep(0.25)
+            result = kernel.WaitForSingleObject(handle, int(timeout * 1000))
+            if result == 0:  # WAIT_OBJECT_0
+                return
+            if result != 258:  # WAIT_TIMEOUT
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            kernel.CloseHandle(handle)
+    else:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
     raise TimeoutError("等待主程序退出超时。")
 
 
@@ -365,7 +523,8 @@ class UpdaterWindow:
 
     def _restart_and_close(self) -> None:
         try:
-            subprocess.Popen([str(self.restart)], cwd=self.install_dir)
+            subprocess.Popen([str(self.restart)], cwd=self.install_dir,
+                             env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"})
         except Exception as error:
             self._render_error(f"更新已完成，但重新启动失败：{error}")
             return

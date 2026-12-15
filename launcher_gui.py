@@ -11,20 +11,22 @@ from datetime import datetime
 from pathlib import Path
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 from tkinter import ttk
 from typing import Callable
 
 import customtkinter as ctk
 
 from config_manager import (
-    ConfigConflictError,
+    config_revision,
+    editable_categories,
+    initialize_default_rules,
     load_user_config,
     merge_user_config,
     parse_batch_keywords,
     save_user_config,
 )
-from file_helper import load_raw_config, validate_config
+from file_helper import ConfigError, load_raw_config, validate_config
 from update_manager import (
     DownloadProgress,
     UpdateCancelled,
@@ -49,7 +51,9 @@ from launcher_core import (
     app_base_dir,
     build_command,
     build_operation_progress_view,
-    build_preview_rows,
+    PreviewPlan,
+    run_preview,
+    start_engine,
     build_safety_status_text,
     build_update_progress_text,
     build_update_status_text,
@@ -67,13 +71,12 @@ from launcher_core import (
     responsive_layout_for_width,
     save_settings as core_save_settings,
     toggle_preview_column,
-    undo_log_status,
     validate_paths,
     wheel_delta_to_units,
 )
 
 
-VERSION_FALLBACK = "2.6.0"
+VERSION_FALLBACK = "2.6.1"
 APP_TITLE = f"Windows 文件整理助手 v{VERSION_FALLBACK}"
 LAUNCHER_OUTPUT_LOG = "launcher_run_output.log"
 UPDATE_CHECK_LOG = "update_check.log"
@@ -117,6 +120,7 @@ MODE_LABELS = {
     "apply": "执行整理",
     "undo-last": "撤销上次",
 }
+UPDATING = {"downloading", "verifying", "preparing_install", "updater_started"}
 
 
 def display_version(base_dir: Path) -> str:
@@ -124,7 +128,7 @@ def display_version(base_dir: Path) -> str:
 
 
 class LauncherGui:
-    def __init__(self, root: ctk.CTk) -> None:
+    def __init__(self, root: ctk.CTk, *, check_updates: bool = True) -> None:
         self.root = root
         self.root.title(APP_TITLE)
         self.root.minsize(1280, 720)
@@ -148,13 +152,17 @@ class LauncherGui:
         self.script_path = ctk.StringVar(value=settings.script_path)
         self.root_path = ctk.StringVar(value=settings.root_path)
         self.config_path = ctk.StringVar(value=settings.config_path)
-        initial_mode = settings.mode if settings.mode in {"dry-run", "apply"} else "dry-run"
+        initial_mode = "dry-run"
         self.run_mode = ctk.StringVar(value=initial_mode)
         self.workspace_mode = ctk.StringVar(value="整理" if initial_mode == "apply" else "预览")
         self.use_archive = ctk.BooleanVar(value=bool(settings.archive_enabled))
         self.open_result_folder = ctk.BooleanVar(value=bool(settings.open_result_folder))
-        self.preview_acknowledged = ctk.BooleanVar(value=True)
-        self.undo_acknowledged = ctk.BooleanVar(value=True)
+        self.preview_acknowledged = ctk.BooleanVar(value=False)
+        self.undo_acknowledged = ctk.BooleanVar(value=False)
+        self.preview_plan: PreviewPlan | None = None
+        self.preview_generation = 0
+        self.last_report_path: Path | None = None
+        self.report_attempted = False
 
         self.mode_buttons: dict[str, ctk.CTkButton] = {}
         self.task_nav_button: ctk.CTkButton | None = None
@@ -170,6 +178,8 @@ class LauncherGui:
         self.history_state = ApplyHistoryState(runs=())
         self.history_runs_by_item: dict[str, HistoryRun] = {}
         self.config_dirty = False
+        self.loaded_revision: tuple[str, str] | None = None
+        self.loaded_user_config: dict[str, object] = {}
         self.config_entries: dict[str, dict[str, object]] = {}
         self.config_order: list[str] = []
         self.selected_config_category = ""
@@ -258,7 +268,8 @@ class LauncherGui:
         self.update_path_status()
         self._initializing = False
         self._ensure_ui_poll()
-        self.root.after(1200, self.check_for_updates_async)
+        if check_updates:
+            self.root.after(1200, self.check_for_updates_async)
 
     def _font(
         self,
@@ -1029,7 +1040,7 @@ class LauncherGui:
     def _populate_run_options(self, parent: ctk.CTkFrame) -> None:
         self.preview_ack_check = ctk.CTkCheckBox(
             parent,
-            text="已查看扫描预览；整理模式点击后直接开始运行",
+            text="已查看本次扫描预览，开始整理时再次确认",
             variable=self.preview_acknowledged,
             fg_color=COLOR_ACCENT,
             hover_color=COLOR_ACCENT_HOVER,
@@ -1197,6 +1208,9 @@ class LauncherGui:
         self._set_navigation_colors("tasks")
 
     def show_config_page(self) -> None:
+        if self.update_status in UPDATING:
+            self._raise_update_window()
+            return
         if self.active_page == "config":
             return
         self.active_page = "config"
@@ -1541,7 +1555,7 @@ class LauncherGui:
         ).grid(row=0, column=0, sticky="w")
         self.config_status = ctk.CTkLabel(header, text="未修改", text_color=COLOR_MUTED)
         self.config_status.grid(row=0, column=1, padx=12)
-        ctk.CTkButton(
+        self.config_save_button = ctk.CTkButton(
             header,
             text="保存配置",
             command=self.save_config_editor,
@@ -1549,7 +1563,13 @@ class LauncherGui:
             hover_color=COLOR_ACCENT_HOVER,
             corner_radius=11,
             height=40,
-        ).grid(row=0, column=2)
+        )
+        self.config_save_button.grid(row=0, column=2)
+        ctk.CTkButton(
+            header, text="重新加载", command=self.reload_config_editor,
+            fg_color=COLOR_SURFACE_ALT, text_color=COLOR_INK, hover_color=COLOR_OUTLINE,
+            width=96, height=40,
+        ).grid(row=0, column=3, padx=(8, 0))
 
         self.config_guard_frame = ctk.CTkFrame(
             page, fg_color=COLOR_ACCENT_SOFT, corner_radius=12,
@@ -1682,48 +1702,34 @@ class LauncherGui:
         self.keyword_scroll.grid(row=4, column=0, sticky="nsew", padx=18, pady=(8, 18))
         self.keyword_scroll.grid_columnconfigure(0, weight=1)
 
+    def reload_config_editor(self) -> None:
+        if self.update_status in UPDATING:
+            return
+        if self.config_dirty and not messagebox.askyesno(
+            "重新加载配置", "重新加载将放弃尚未保存的修改。继续吗？", parent=self.root, default="no"
+        ):
+            return
+        self.load_config_editor()
+
     def load_config_editor(self) -> None:
         official_path = self.base_dir / "config.default.yaml"
         user_path = self.base_dir / "user_config.yaml"
+        self.loaded_revision = None
+        self.config_save_button.configure(state="disabled")
         try:
+            revision = config_revision(self.base_dir)
             official = load_raw_config(official_path)
             user = load_user_config(user_path)
+            entries = editable_categories(official, user)
+            if revision != config_revision(self.base_dir):
+                raise ValueError("配置已更改，请重新加载。")
         except Exception as exc:
-            self.config_status.configure(text=f"读取失败：{exc}", text_color=COLOR_DANGER)
+            self.config_status.configure(text=f"读取失败，已禁止保存。{str(exc)[:105]}", text_color=COLOR_DANGER, wraplength=390)
             return
-        self.config_entries = {}
-        official_categories = official.get("categories", {}) or {}
-        user_categories = user.get("categories", {}) or {}
-        for name, data in official_categories.items():
-            override = user_categories.get(name, {}) or {}
-            disabled = {str(item).casefold() for item in override.get("disabled_keywords", []) or []}
-            keywords = [
-                {"text": str(word), "official": True, "enabled": str(word).casefold() not in disabled}
-                for word in data.get("keywords", []) or []
-            ]
-            keywords.extend(
-                {"text": str(word), "official": False, "enabled": True}
-                for word in override.get("added_keywords", []) or []
-            )
-            self.config_entries[str(name)] = {
-                "official": True,
-                "enabled": bool(override.get("enabled", True)),
-                "merge_enabled": bool(override.get("merge_enabled", data.get("merge_enabled", False))),
-                "keywords": keywords,
-            }
-        for name, override in user_categories.items():
-            if name in official_categories or not override.get("custom", False):
-                continue
-            disabled = {str(item).casefold() for item in override.get("disabled_keywords", []) or []}
-            self.config_entries[str(name)] = {
-                "official": False,
-                "enabled": bool(override.get("enabled", True)),
-                "merge_enabled": bool(override.get("merge_enabled", True)),
-                "keywords": [
-                    {"text": str(word), "official": False, "enabled": str(word).casefold() not in disabled}
-                    for word in override.get("keywords", []) or []
-                ],
-            }
+        self.loaded_user_config = user
+        self.loaded_revision = revision
+        self.config_save_button.configure(state="normal")
+        self.config_entries = entries
         requested = [str(name) for name in user.get("category_order", []) or []]
         defaults = [str(name) for name in official.get("category_priority", []) or []]
         self.config_order = []
@@ -1923,24 +1929,35 @@ class LauncherGui:
         for name in self.config_order:
             entry = self.config_entries[name]
             keywords = entry["keywords"]  # type: ignore[assignment]
+            # Retain extension fields from imported rules that the editor does not expose.
+            original = self.loaded_user_config.get("categories", {}).get(name, {})
+            extra = {
+                key: value for key, value in original.items()
+                if key not in {"enabled", "merge_enabled", "custom", "keywords", "added_keywords", "disabled_keywords"}
+            }
             if entry["official"]:
                 categories[name] = {
+                    **extra,
                     "enabled": bool(entry["enabled"]),
                     "merge_enabled": bool(entry["merge_enabled"]),
                     "added_keywords": [item["text"] for item in keywords if not item["official"]],
-                    "disabled_keywords": [item["text"] for item in keywords if item["official"] and not item["enabled"]],
+                    "disabled_keywords": [item["text"] for item in keywords if not item["enabled"]] + entry.get("inactive_words", []),
                 }
             else:
                 categories[name] = {
+                    **extra,
                     "custom": True,
                     "enabled": bool(entry["enabled"]),
                     "merge_enabled": bool(entry["merge_enabled"]),
                     "keywords": [item["text"] for item in keywords],
-                    "disabled_keywords": [item["text"] for item in keywords if not item["enabled"]],
+                    "disabled_keywords": [item["text"] for item in keywords if not item["enabled"]] + entry.get("inactive_words", []),
                 }
-        return {"version": 1, "category_order": list(self.config_order), "categories": categories}
+        return {**self.loaded_user_config, "version": 1, "category_order": list(self.config_order), "categories": categories}
 
     def save_config_editor(self) -> bool:
+        if self.loaded_revision is None or self.update_status in UPDATING:
+            self.config_status.configure(text="请在更新结束后成功加载配置再保存。", text_color=COLOR_DANGER)
+            return False
         official_path = self.base_dir / "config.default.yaml"
         user_path = self.base_dir / "user_config.yaml"
         try:
@@ -1948,10 +1965,13 @@ class LauncherGui:
             user = self.build_user_config_from_editor()
             effective = merge_user_config(official, user)
             validate_config(effective)
-            save_user_config(user_path, user)
-        except (OSError, ValueError, ConfigConflictError) as exc:
+            save_user_config(user_path, user, expected_revision=self.loaded_revision)
+            self.loaded_revision = config_revision(self.base_dir)
+            self.loaded_user_config = user
+        except (OSError, ValueError, KeyError, TypeError, ConfigError) as exc:
             self.config_status.configure(text=f"无法保存：{exc}", text_color=COLOR_DANGER)
             return False
+        self.invalidate_preview()
         self.config_dirty = False
         self.config_status.configure(text=f"已保存：{user_path.name}", text_color=COLOR_SUCCESS)
         return True
@@ -2199,6 +2219,7 @@ class LauncherGui:
         error: str = "",
     ) -> None:
         self._set_update_status(status)
+        self._set_button_state(self.config_nav_button, "disabled" if status in UPDATING else "normal")
         if latest_version:
             self.update_latest_version = latest_version
         if not self._update_window_is_open() or self.update_status_label is None or self.update_action_button is None:
@@ -2216,7 +2237,8 @@ class LauncherGui:
         if status == "checking":
             self._configure_update_action("正在检查…", False, lambda: None)
         elif status == "available":
-            self._configure_update_action("立即更新", True, self.start_update_download)
+            label = "立即更新" if getattr(sys, "frozen", False) else "仅下载新版"
+            self._configure_update_action(label, True, self.start_update_download)
         elif status in {"downloading", "verifying"}:
             self._configure_update_action("停止更新", True, self.stop_update_download)
         elif status in {"preparing_install", "updater_started"}:
@@ -2349,6 +2371,13 @@ class LauncherGui:
             self._finish_update_cancelled()
         elif kind == "download_failed":
             self._finish_update_failed(str(payload[0]))
+        elif kind == "source_downloaded":
+            package = Path(str(payload[0]))
+            self._release_update_lock()
+            self._set_update_window_state("downloaded", str(payload[1]))
+            if self.update_status_label is not None:
+                self.update_status_label.configure(text=f"已下载并校验。源码模式不替换当前文件。\n{package}")
+                self._configure_update_action("打开下载目录", True, lambda: os.startfile(package.parent))
         elif kind == "updater_started":
             self._finish_updater_started(str(payload[0]))
         elif kind == "operation_progress":
@@ -2365,11 +2394,15 @@ class LauncherGui:
                 )
             else:
                 return
+            if progress.report_path is not None:
+                self.report_attempted = True
+                self.last_report_path = Path(progress.report_path) if progress.report_path else None
             self.render_operation_progress(progress)
         elif kind == "operation_output":
             self.append_operation_output(str(payload[0]))
-        elif kind == "preview_success":
-            self._finish_preview_success(payload[0])  # type: ignore[arg-type]
+        elif kind == "plan_ready":
+            generation, settings, plan, confirm_undo = payload
+            self._accept_plan(generation, settings, plan, confirm_undo)
         elif kind == "preview_failure":
             self._finish_preview_failure(str(payload[0]))
         elif kind == "operation_finished":
@@ -2516,6 +2549,9 @@ class LauncherGui:
         self.start_update_download()
 
     def start_update_download(self) -> None:
+        if self.config_dirty:
+            self.request_config_navigation(self.start_update_download)
+            return
         info = self.manual_update_info
         if info is None:
             self.start_manual_update_check()
@@ -2614,28 +2650,29 @@ class LauncherGui:
                 progress_callback=self._receive_update_progress,
             )
             latest_version = str(getattr(info, "version"))
+            if not getattr(sys, "frozen", False):
+                self._enqueue_ui_event("source_downloaded", package, latest_version)
+                return
             self._set_update_status("preparing_install")
             self._enqueue_ui_event("render_preparing", latest_version)
             if not os.access(self.base_dir, os.W_OK):
                 raise PermissionError(f"安装目录不可写：{self.base_dir}")
             updater_exe = self.base_dir / "updater.exe"
-            updater_script = self.base_dir / "updater.py"
-            restart = Path(sys.executable) if getattr(sys, "frozen", False) else Path(__file__).resolve()
-            if updater_exe.exists():
-                temporary_updater = package.parent / "updater.exe"
-                shutil.copy2(updater_exe, temporary_updater)
-                command = [str(temporary_updater)]
-            elif updater_script.exists():
-                command = [sys.executable, str(updater_script)]
-            else:
-                raise FileNotFoundError("找不到 updater.exe 或 updater.py。")
+            if not updater_exe.is_file():
+                raise FileNotFoundError("缺少更新器 updater.exe，未安装更新。")
+            restart = Path(sys.executable)
+            temporary_updater = package.parent / "updater.exe"
+            shutil.copy2(updater_exe, temporary_updater)
+            command = [str(temporary_updater)]
             command.extend([
                 "--package", str(package),
                 "--install-dir", str(self.base_dir),
                 "--parent-pid", str(os.getpid()),
                 "--restart", str(restart),
             ])
-            subprocess.Popen(command, cwd=self.base_dir, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            # The copied updater must not inherit the running one-file app's extraction directory.
+            subprocess.Popen(command, cwd=package.parent, env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"},
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             self._enqueue_ui_event("updater_started", latest_version)
         except UpdateCancelled:
             self._enqueue_ui_event("download_cancelled")
@@ -2658,6 +2695,10 @@ class LauncherGui:
 
     def _finish_updater_started(self, latest_version: str) -> None:
         self._set_update_window_state("updater_started", latest_version)
+        if self.config_dirty:
+            self._set_update_window_state("failed", error="仍有未保存的配置，请处理后重新更新。")
+            self._release_update_lock()
+            return
         self._prepare_app_close()
         self.root.after(100, self.root.destroy)
 
@@ -3167,7 +3208,7 @@ class LauncherGui:
                 text=build_safety_status_text(mode, self.use_archive.get()),
                 text_color=COLOR_ACCENT_SOFT,
             )
-            self.mode_description.configure(text="已看预览默认勾选；点击开始整理后会追加一次性 --yes。")
+            self.mode_description.configure(text="请先扫描，在运行选项中勾选已查看预览，再确认本次整理。")
             if self.archive_check is not None:
                 self.archive_check.configure(state="normal")
         elif mode == "undo-last":
@@ -3183,7 +3224,7 @@ class LauncherGui:
             self.safety_status.configure(text=build_safety_status_text(mode, False), text_color="#DCE8DF")
             self.mode_description.configure(text="扫描并输出整理计划和报告，不移动、不合并、不压缩任何文件。")
             if self.archive_check is not None:
-                self.archive_check.configure(state="normal")
+                self.archive_check.configure(state="disabled")
         if self.primary_action_button is not None:
             self.primary_action_button.configure(
                 text="开始整理" if mode == "apply" else "扫描预览",
@@ -3191,7 +3232,7 @@ class LauncherGui:
                 hover_color=COLOR_ACCENT_HOVER if mode == "apply" else COLOR_NAV_HOVER,
             )
         if self.preview_ack_check is not None:
-            self.preview_ack_check.configure(state="normal" if mode == "apply" else "disabled")
+            self.preview_ack_check.configure(state="normal" if mode == "apply" and self.preview_plan else "disabled")
         self.update_path_status()
         self.auto_save_settings()
 
@@ -3199,13 +3240,7 @@ class LauncherGui:
         self.run_mode.set("apply" if selected == "整理" else "dry-run")
 
     def run_primary_action(self) -> None:
-        if self.run_mode.get() == "apply":
-            if not self.preview_acknowledged.get():
-                self.show_feedback("请先勾选“已查看扫描预览”，再开始真实整理。", "warning")
-                return
-            self.run_in_powershell()
-        else:
-            self.scan_preview()
+        self.run_in_powershell()
 
     def set_operation_running(self, running: bool) -> None:
         state = "disabled" if running else "normal"
@@ -3339,6 +3374,8 @@ class LauncherGui:
         self.on_mode_changed()
 
     def on_path_changed(self, *_args: object) -> None:
+        if not self._initializing:
+            self.invalidate_preview()
         self.update_path_status()
         self.auto_save_settings()
 
@@ -3416,41 +3453,66 @@ class LauncherGui:
         for row_id in self.preview_table.get_children():
             self.preview_table.delete(row_id)
 
+    def invalidate_preview(self) -> None:
+        self.preview_generation += 1
+        self.preview_plan = None
+        self.preview_acknowledged.set(False)
+        self.undo_acknowledged.set(False)
+        self.report_attempted = False
+        self.last_report_path = None
+        if self.preview_batch_after_id is not None:
+            self.root.after_cancel(self.preview_batch_after_id)
+            self.preview_batch_after_id = None
+            self.preview_pending_rows = []
+            self.operation_gate.end_task()
+            self.set_operation_running(False)
+        self.clear_preview_table()
+        self.preview_summary_label.configure(text="待扫描")
+        if self.preview_ack_check is not None:
+            self.preview_ack_check.configure(state="disabled")
+        self.set_preview("")
+
     def scan_preview(self) -> None:
-        self.reset_preview_column_widths()
-        root_value = clean_path_value(self.root_path.get())
-        config_value = clean_path_value(self.config_path.get())
-        if not root_value:
-            self.show_feedback("要处理的文件夹路径不能为空。", "error")
-            return
-        if not Path(root_value).is_dir():
-            self.show_feedback(f"要处理的文件夹不存在：{root_value}", "error")
-            return
-        if config_value and not Path(config_value).is_file():
-            self.show_feedback(f"config.yaml 不存在：{config_value}", "error")
-            return
+        self._request_plan("dry-run")
+
+    def _request_plan(self, mode: str, confirm_undo: bool = False) -> None:
         if not self.operation_gate.begin_task():
             self.show_feedback("更新或其他整理任务正在运行，请等待完成后再试。", "warning")
             return
+        if mode == "dry-run":
+            self.invalidate_preview()
+        settings = self.settings_for_mode(mode)
         self.set_operation_running(True)
-        self.show_feedback("正在后台扫描，窗口可以继续查看。", "info")
-        self.render_operation_progress(OperationProgress("validate", message="正在准备扫描预览"))
+        self.show_feedback("正在读取撤销记录。" if mode == "undo-last" else "正在后台扫描，窗口可以继续查看。", "info")
+        self.render_operation_progress(OperationProgress("validate", message="正在核对目录与配置"))
         threading.Thread(
             target=self._scan_preview_worker,
-            args=(root_value, config_value or None),
+            args=(settings, self.preview_generation, confirm_undo),
             daemon=True,
         ).start()
 
-    def _scan_preview_worker(self, root_value: str, config_value: str | None) -> None:
+    def _scan_preview_worker(self, settings: LauncherSettings, generation: int, confirm_undo: bool) -> None:
         try:
-            rows = build_preview_rows(
-                root_value,
-                config_value,
-                progress_callback=lambda event: self._enqueue_ui_event("operation_progress", event),
-            )
-            self._enqueue_ui_event("preview_success", rows)
+            plan = run_preview(settings, lambda event: self._enqueue_ui_event("operation_progress", event))
+            self._enqueue_ui_event("plan_ready", generation, settings, plan, confirm_undo)
         except Exception as exc:
-            self._enqueue_ui_event("preview_failure", f"{type(exc).__name__}: {exc}")
+            self._enqueue_ui_event("preview_failure", str(exc))
+
+    def _accept_plan(
+        self, generation: int, settings: LauncherSettings, plan: PreviewPlan, confirm_undo: bool,
+    ) -> None:
+        if generation != self.preview_generation or settings != self.settings_for_mode(settings.mode):
+            self._finish_preview_failure("路径或配置已变化，请重新预览。")
+            return
+        if settings.mode == "undo-last":
+            self.operation_gate.end_task()
+            self.set_operation_running(False)
+            self._confirm_undo(plan, settings, confirm_undo)
+            return
+        self.preview_plan = plan
+        self.last_report_path = plan.report
+        self.report_attempted = True
+        self._finish_preview_success(list(plan.rows))
 
     def _finish_preview_success(self, rows: list[object]) -> None:
         self.clear_preview_table()
@@ -3537,12 +3599,15 @@ class LauncherGui:
                 status="success",
             )
         )
+        report_error = self.report_attempted and not self.last_report_path
         self.show_feedback(
-            f"扫描预览完成，共 {len(rows)} 项；没有移动、重命名、压缩或删除文件。",
-            "success",
+            f"扫描预览完成，共 {len(rows)} 项。" + ("报告写入失败，请查看日志。" if report_error else "未移动或重命名文件。"),
+            "warning" if report_error else "success",
         )
 
     def _finish_preview_failure(self, message: str) -> None:
+        self.invalidate_preview()
+        self.report_attempted = True
         self.operation_gate.end_task()
         self.set_operation_running(False)
         self.render_operation_progress(OperationProgress("complete", message="扫描预览失败", status="failed"))
@@ -3553,7 +3618,13 @@ class LauncherGui:
         if not root_value:
             self.show_feedback("请先选择要处理的文件夹。", "warning")
             return
-        report = find_latest_report(root_value)
+        report = self.last_report_path if self.report_attempted else find_latest_report(root_value)
+        if self.report_attempted and (
+            not report or report.parent.resolve() != Path(root_value).expanduser().resolve()
+            or report.suffix.casefold() != ".xlsx" or not report.is_file()
+        ):
+            self.show_feedback("本次报告生成失败或已被移走，请查看日志。", "warning")
+            return
         if report is None:
             self.show_feedback("未找到整理报告，请先执行扫描预览或整理。", "info")
             return
@@ -3563,32 +3634,52 @@ class LauncherGui:
             self.show_feedback(f"无法打开整理报告：{exc}", "error")
 
     def preview_undo(self) -> None:
-        root_value = clean_path_value(self.root_path.get())
-        if not root_value:
-            self.show_feedback("请先选择要处理的文件夹。", "warning")
-            return
-        ok, status = undo_log_status(root_value)
-        command = self.build_command_for_mode("undo-last", include_yes=False)
-        if command:
-            self.set_preview(command)
-        self.show_feedback(
-            f"{status}；预览撤销只生成命令，不追加 --yes，不执行真实撤销。",
-            "info" if ok else "warning",
-        )
+        self._request_plan("undo-last")
 
     def run_undo_last(self) -> None:
-        root_value = clean_path_value(self.root_path.get())
-        ok, status = undo_log_status(root_value)
-        if not ok:
-            self.show_feedback(status, "warning")
-            return
         if not self.undo_acknowledged.get():
             self.show_feedback("请先勾选撤销说明，再执行真实撤销。", "warning")
             return
-        command = self.build_command_for_mode("undo-last", include_yes=True)
-        if not command:
+        self._request_plan("undo-last", confirm_undo=True)
+
+    def _confirm_undo(self, plan: PreviewPlan, settings: LauncherSettings, confirm: bool) -> None:
+        summary = (
+            f"目录：{plan.root}\n批次：{plan.run_id}\n时间：{plan.time}\n"
+            f"待移回 {plan.moves} 项，检查 {plan.directories} 个已创建目录。"
+        )
+        try:
+            self.set_preview(build_command(settings))
+        except ValueError as exc:
+            self.invalidate_preview()
+            self.show_feedback(str(exc), "error")
             return
-        self.set_preview(command)
+        self.render_operation_progress(OperationProgress("complete", message="撤销记录已核对", status="success"))
+        if not confirm:
+            self.show_feedback("撤销预览\n" + summary, "info")
+            return
+        if not self.undo_acknowledged.get():
+            return
+        self.undo_acknowledged.set(False)
+        if messagebox.askyesno(
+            "确认撤销上次整理", summary + "\n只移除记录中的空目录，保留压缩包。确定撤销吗？",
+            parent=self.root, default="no", icon="warning",
+        ):
+            self._start_confirmed(settings, plan)
+
+    def _start_confirmed(self, settings: LauncherSettings, plan: PreviewPlan) -> None:
+        if settings != self.settings_for_mode(settings.mode):
+            self.invalidate_preview()
+            self.show_feedback("操作参数已改变，请重新核对。", "warning")
+            return
+        try:
+            command = build_command(settings, include_yes=True, expected_plan=plan.token)
+            ordinary = build_command(settings)
+        except ValueError as exc:
+            self.show_feedback(str(exc), "error")
+            return
+        self.invalidate_preview()
+        self.report_attempted = settings.mode == "apply"
+        self.set_preview(ordinary)
         self.save_settings(show_message=False)
         self.start_background_command(command)
 
@@ -3650,19 +3741,33 @@ class LauncherGui:
         self.show_feedback("命令已复制。", "success")
 
     def run_in_powershell(self) -> None:
-        mode = self.run_mode.get()
-        if mode != "apply":
+        if self.run_mode.get() != "apply":
             self.scan_preview()
             return
+        plan = self.preview_plan
+        if plan is None or self.preview_batch_after_id is not None:
+            self.show_feedback("请切换到预览并先扫描当前目录。", "warning")
+            return
+        planned = [row for row in plan.rows if row.status == "planned"]
+        if not planned:
+            self.show_feedback("本次没有可整理的项目，请核对跳过和冲突原因。", "warning")
+            return
         if not self.preview_acknowledged.get():
-            self.show_feedback("请先勾选“已查看扫描预览”。", "warning")
+            if self.accordion_open_title != "运行选项":
+                self.toggle_accordion("运行选项")
+            self.show_feedback("请在运行选项中勾选“已查看本次扫描预览”。", "warning")
             return
-        command = self.build_command_for_mode("apply", include_yes=True)
-        if not command:
-            return
-        self.set_preview(command)
-        self.save_settings(show_message=False)
-        self.start_background_command(command)
+        settings = self.settings_for_mode("apply")
+        compression = "整理后压缩，各目标目录分别生成 ZIP。" if settings.archive_enabled else "不压缩。"
+        self.preview_acknowledged.set(False)
+        if messagebox.askyesno(
+            "确认开始整理",
+            f"目录：{plan.root}\n计划处理 {len(planned)} 个来源，生成 {len({r.target_name for r in planned})} 个目标。"
+            f"\n跳过或冲突 {len(plan.rows) - len(planned)} 项。{compression}\n"
+            "将按预览移动、重命名或合并文件夹。确定执行吗？",
+            parent=self.root, default="no", icon="warning",
+        ):
+            self._start_confirmed(settings, plan)
 
     def start_background_command(self, command: str) -> None:
         log_path = self.base_dir / LAUNCHER_OUTPUT_LOG
@@ -3690,44 +3795,13 @@ class LauncherGui:
 
     def run_hidden_powershell(self, command: str, log_path: Path) -> None:
         started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         structured_status = ""
         try:
             with log_path.open("a", encoding="utf-8", errors="replace") as log_file:
                 log_file.write(f"\n[{started_at}] 启动后台 PowerShell\n")
                 log_file.write(f"命令：{command}\n")
                 log_file.flush()
-                powershell_command = (
-                    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
-                    "$OutputEncoding = [Console]::OutputEncoding; "
-                    f"{command}"
-                )
-                env = {
-                    **os.environ,
-                    "PYTHONIOENCODING": "utf-8",
-                    "PYTHONUNBUFFERED": "1",
-                    "FILE_ORGANIZER_PROGRESS": "jsonl",
-                }
-                proc = subprocess.Popen(
-                    [
-                        "powershell.exe",
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-Command",
-                        powershell_command,
-                    ],
-                    cwd=str(self.base_dir),
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    creationflags=creationflags,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                )
+                proc = start_engine(command, self.base_dir)
                 if proc.stdout is not None:
                     for line in proc.stdout:
                         progress = parse_operation_progress_line(line)
@@ -3739,6 +3813,7 @@ class LauncherGui:
                         log_file.write(line)
                         log_file.flush()
                         self._enqueue_ui_event("operation_output", line)
+                    proc.stdout.close()
                 return_code = proc.wait()
                 finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 log_file.write(f"\n[{finished_at}] 后台任务结束，退出码：{return_code}\n")
@@ -3752,22 +3827,37 @@ class LauncherGui:
         self.operation_gate.end_task()
         self.set_operation_running(False)
         log_path = self.base_dir / LAUNCHER_OUTPUT_LOG
-        if return_code == 0 and structured_status == "partial":
+        if return_code != 0 or structured_status in {"failed", "cancelled"}:
+            self.render_operation_progress(OperationProgress("complete", message="后台任务未完成", status="failed"))
+            self.show_feedback(f"后台任务未完成，请查看输出与日志：{log_path}", "error")
+        elif structured_status == "no_changes":
+            self._stop_operation_spinner(COLOR_MUTED)
+            self.show_feedback("没有待整理项目，未移动任何文件。", "info")
+        elif structured_status == "partial":
             self.render_operation_progress(OperationProgress("complete", message="任务部分成功", status="partial"))
             self.show_feedback(f"任务部分成功，请查看报告和日志：{log_path}", "warning")
-        elif return_code == 0:
+        elif self.report_attempted and not self.last_report_path:
+            self.show_feedback("整理已完成，但本次报告生成失败，请查看日志。", "warning")
+        else:
             if structured_status != "success":
                 self.render_operation_progress(OperationProgress("complete", message="后台任务已完成", status="success"))
             else:
                 self._stop_operation_spinner(COLOR_SUCCESS)
             self.show_feedback(f"后台任务已完成；输出日志：{log_path}", "success")
-        else:
-            self.render_operation_progress(OperationProgress("complete", message="后台任务失败", status="failed"))
-            self.show_feedback(f"后台任务失败，退出码：{return_code}；请查看日志：{log_path}", "error")
 
 
 def main() -> None:
+    checking = sys.argv[1:] == ["--check-install"]
+    if getattr(sys, "frozen", False):
+        initialize_default_rules(app_base_dir())
     root = ctk.CTk()
+    if checking:
+        # Exercise the actual packaged UI, without network checks or opening a user directory.
+        root.withdraw()
+        LauncherGui(root, check_updates=False)
+        root.update()
+        root.destroy()
+        return
     LauncherGui(root)
     root.mainloop()
 
