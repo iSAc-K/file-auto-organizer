@@ -1130,18 +1130,58 @@ def list_zip_with_stdlib(archive: Path) -> Tuple[bool, List[str], str]:
         return False, [], f"zip 清单读取失败：{exc}"
 
 
+def find_windows_tar() -> Optional[Path]:
+    # Use the Windows libarchive tool, not an unrelated tar from the order directory or PATH.
+    system_root = os.environ.get("SystemRoot")
+    if not system_root:
+        return None
+    tar = Path(system_root) / "System32" / "tar.exe"
+    return tar if tar.is_file() else None
+
+
 def run_archive_list(tool: Path, archive: Path) -> Tuple[bool, List[str], str]:
-    if archive.suffix.lower() == ".zip":
+    """List without extracting. The preferred extractor WinRAR.exe has no lb command."""
+    suffix = archive.suffix.lower()
+    if suffix == ".zip":
         return list_zip_with_stdlib(archive)
-    command = [str(tool), "lb", "-p-", str(archive)]
+    if suffix not in {".rar", ".7z"}:
+        return False, [], "不支持的压缩包格式。"
+
+    # UnRAR is selected by choose_archive_tool only if WinRAR is unavailable.
+    console = tool if tool.name.casefold() in {"unrar.exe", "unrar"} else tool.with_name("Rar.exe")
+    if suffix == ".rar" and console.is_file():
+        # -scfr makes redirected output UTF-8 regardless of the user's Windows code page.
+        command = [str(console), "lb", "-cfg-", "-p-", "-scfr", str(archive)]
+        encoding = "utf-8"
+    else:
+        tar = find_windows_tar()
+        if tar is None:
+            if suffix == ".rar":
+                return False, [], "缺少 Rar.exe 和 Windows tar.exe，请安装完整的 WinRAR。"
+            return False, [], "读取 7z 清单需要 Windows 自带的 tar.exe，请检查系统组件。"
+        command = [str(tar), "-tf", str(archive)]
+        # Windows tar writes in the system code page, even with PYTHONUTF8=1.
+        encoding = "mbcs" if os.name == "nt" else "utf-8"
+
+    reader = Path(command[0]).name
     try:
-        proc = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3)
-    except Exception as exc:
-        return False, [], str(exc)
-    output = (proc.stdout or "") + (proc.stderr or "")
-    names = [line.strip() for line in output.splitlines() if line.strip()]
-    if proc.returncode != 0 or not names:
-        return False, names, output.strip() or "压缩包清单为空或读取失败。"
+        proc = subprocess.run(
+            command, stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0:
+            detail = proc.stderr.decode(encoding, errors="replace").strip()
+            return False, [], detail or f"{reader} 读取失败，退出码 {proc.returncode}。"
+        # Diagnostics must never become file names or change the detected outer directory.
+        names = [line for line in proc.stdout.decode(encoding).splitlines() if line.strip()]
+    except subprocess.TimeoutExpired:
+        return False, [], f"{reader} 读取清单超时，请检查压缩包和所在磁盘。"
+    except UnicodeDecodeError:
+        return False, [], f"{reader} 无法正确读取文件名编码，已跳过。"
+    except OSError as exc:
+        return False, [], f"无法运行 {reader}：{exc}"
+    if not names:
+        return False, [], "压缩包清单为空或读取失败。"
     return True, names, ""
 
 

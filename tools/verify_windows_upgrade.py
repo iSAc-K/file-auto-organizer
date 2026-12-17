@@ -142,10 +142,59 @@ def exercise_archives(app: Path, orders: Path) -> None:
     print("PASS  发布版使用 WinRAR 处理同名来源、单文件包、历史包，撤销保留全部 6 个 ZIP", flush=True)
 
 
-def verify(legacy: Path, release: Path, temp: Path) -> None:
+def exercise_rar_7z(app: Path, orders: Path) -> None:
+    winrar = file_helper.find_winrar()
+    tar = file_helper.find_windows_tar()
+    if not winrar or not winrar.with_name("Rar.exe").is_file() or not tar:
+        print("SKIP  无法创建实测样本，需要完整版 WinRAR 和 Windows tar.exe。")
+        return
+    rar = winrar.with_name("Rar.exe")
+    orders.mkdir()
+    source = orders.parent / "制样"
+    source.mkdir()
+    outer = "1216-工坊章-2单-3个"
+    previous = "17~19-1213-1215-军牌项链-6单-6个"
+    for label, name, extension in (("甲", outer, ".rar"), ("乙", outer, ".7z"), ("旧", previous, ".rar")):
+        (source / name).mkdir(exist_ok=True)
+        (source / name / "核对.txt").write_bytes(label.encode())
+        path = orders / ("样本 " + label + extension)
+        command = ([rar, "a", "-cfg-", "-inul", path, name] if extension == ".rar"
+                   else [tar, "--format=7zip", "-cf", path, name])
+        subprocess.run(command, cwd=source, check=True, timeout=30, stdin=subprocess.DEVNULL)
+    inputs = list(orders.iterdir())
+    before = hashes(inputs)
+    settings = replace(launcher.default_settings(app), root_path=str(orders), open_result_folder=False)
+    plan = launcher.run_preview(settings)
+    require(len(plan.rows) == 3 and not any(p.is_dir() for p in orders.iterdir()), "压缩包预览异常")
+    merged = "1~2-1216-用户定制-4单-6个"
+    require(sum(r.original_name == outer and r.target_name == merged for r in plan.rows) == 2,
+            f"RAR 或 7z 的中文目录、品类或合并计划错误 {plan.rows}")
+    require(any(r.original_name == previous and r.action == "跳过" and "合并目标" in r.reason
+                for r in plan.rows), "历史 RAR 未正确识别")
+    engine = app / "engine" / "OrganizerRuntime.exe"
+    script = app / "file_helper.py"
+    execute(engine, script, "--root", orders, "--apply", "--archive", "--expect-plan", plan.token,
+            answer="YES\n")
+    expected = sorted(x.encode() for x in ("甲", "乙"))
+    require(sorted(p.read_bytes() for p in (orders / merged).rglob("核对.txt")) == expected,
+            "实际解压结果缺少来源")
+    final_zip = orders / (merged + ".zip")
+    with zipfile.ZipFile(final_zip) as archive:
+        require(sorted(archive.read(n) for n in archive.namelist() if n.endswith("核对.txt")) == expected,
+                "合并 ZIP 内容不符")
+    saved = hashes([final_zip])
+    undo = launcher.run_preview(replace(settings, mode="undo-last"))
+    execute(engine, script, "--root", orders, "--undo-last", "--expect-plan", undo.token, answer="YES\n")
+    restored = sorted((orders / name / "核对.txt").read_bytes() for name in (outer, outer + " (1)"))
+    require(restored == expected and hashes(inputs) == before and hashes([final_zip]) == saved,
+            "RAR、7z 或压缩结果发生变化")
+    print("PASS  RAR 和 7z 中文同名目录、历史 RAR 跳过、合并压缩和撤销，全部原包保留", flush=True)
+
+
+def verify(legacy: Path, release: Path, temp: Path, package: Path | None = None) -> None:
     legacy, release = legacy.resolve(), release.resolve()
-    require((legacy / "VERSION.txt").read_text(encoding="utf-8-sig").splitlines()[0] == "v2.6.0",
-            "需要提供 v2.6.0 发布目录")
+    version = (legacy / "VERSION.txt").read_text(encoding="utf-8-sig").splitlines()[0]
+    require(version in {"v2.6.0", "v2.6.1"}, "需要提供 v2.6.0 或 v2.6.1 发布目录")
     spec = importlib.util.spec_from_file_location("previous_organizer_updater", legacy / "updater.py")
     if spec is None or spec.loader is None:
         raise RuntimeError("旧更新器无法读取")
@@ -183,17 +232,18 @@ def verify(legacy: Path, release: Path, temp: Path) -> None:
                         encoding="utf-8")
     protected = [official, user, old, custom, settings]
     originals = hashes(protected)
-    payload = temp / "升级用"
-    assemble(release, payload, update_only=True)
-    package = temp / "upgrade-test.zip"
-    with zipfile.ZipFile(package, "x", compression=zipfile.ZIP_STORED) as zf:
-        for file in payload.rglob("*"):
-            if file.is_file():
-                zf.write(file, "update/" + file.relative_to(payload).as_posix())
+    if package is None:
+        payload = temp / "升级用"
+        assemble(release, payload, update_only=True)
+        package = temp / "upgrade-test.zip"
+        with zipfile.ZipFile(package, "x", compression=zipfile.ZIP_STORED) as zf:
+            for file in payload.rglob("*"):
+                if file.is_file():
+                    zf.write(file, "update/" + file.relative_to(payload).as_posix())
     previous.apply_update_package(package, app)
     require((app / "VERSION.txt").read_bytes() == (release / "VERSION.txt").read_bytes(), "程序未升级")
     require(hashes(protected) == originals, "旧版更新器修改了规则或设置")
-    print("PASS  v2.6.0 更新器安装新版，5 个本地文件的 SHA-256 不变", flush=True)
+    print(f"PASS  {version} 更新器安装新版，5 个本地文件的 SHA-256 不变", flush=True)
     exercise(app, temp / "订单 A")
     updater.apply_update_package(package, app)
     require(hashes(protected) == originals, "新版更新器修改了规则或设置")
@@ -202,6 +252,7 @@ def verify(legacy: Path, release: Path, temp: Path) -> None:
     print("PASS  新版更新器再次安装，原配置和备份均与初始字节相同", flush=True)
     exercise(app, temp / "订单 B")
     exercise_archives(app, temp / "压缩包订单")
+    exercise_rar_7z(app, temp / "RAR 和 7z 订单")
     require(hashes(protected) == originals, "二次运行后配置或设置被改写")
 
 
@@ -209,11 +260,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="在一次性副本中测试实际 Windows 升级与文件操作。")
     parser.add_argument("--legacy", type=Path, required=True)
     parser.add_argument("--release", type=Path, required=True)
+    parser.add_argument("--package", type=Path, help="指定已经校验过的正式升级 ZIP")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("请在 Windows 上验证。")
     with tempfile.TemporaryDirectory(prefix="organizer-upgrade-test-") as directory:
-        verify(args.legacy, args.release, Path(directory).resolve())
+        verify(args.legacy, args.release, Path(directory).resolve(), args.package)
 
 
 if __name__ == "__main__":

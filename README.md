@@ -1,4 +1,4 @@
-# Windows 文件整理助手 v2.6.1
+# Windows 文件整理助手 v2.6.2
 
 从订单文件夹或压缩包的外层名称识别日期、品类、单量和件数，再按规则排序、编号、重命名或合并。默认先预览。真实整理会移动或重命名来源文件夹，保留原始压缩包，遇到已有目标目录或同名 ZIP 会跳过。合并后每个来源都有独立的子目录。
 
@@ -11,7 +11,15 @@
 
 两个确认项初始均未勾选。改变目录、Python、脚本或配置，保存规则或扫描失败，旧预览都会失效。程序在执行前还会核对当前计划，发现变化会要求重扫。整理和撤销的确认仅当次有效。
 
-处理输入压缩包需要安装 WinRAR。优先使用 `WinRAR.exe`，仅在处理 RAR 且找不到 WinRAR 时才尝试 `UnRAR.exe`。缺少工具或压缩包损坏会记录原因，其他项目可以继续。整理完成后创建 ZIP 不依赖 WinRAR。
+建议安装完整版 WinRAR。预览只读压缩包清单，确认整理后才解压。原始压缩包始终保留。
+
+| 输入格式 | 预览时读取清单 | 确认整理后解压 |
+| --- | --- | --- |
+| RAR | WinRAR 同目录的 `Rar.exe`，缺少时尝试 Windows 自带的 `tar.exe` | `WinRAR.exe` |
+| 7z | Windows 自带的 `tar.exe` | `WinRAR.exe` |
+| ZIP | Python 自带的 `zipfile` | `WinRAR.exe` |
+
+找不到 `WinRAR.exe` 时，仅 RAR 可改用 `UnRAR.exe` 读取清单和解压。缺少所需工具、清单读取失败或超时时，程序会跳过对应压缩包并记录原因，其余项目继续处理。整理后创建 ZIP 不依赖 WinRAR。
 
 ## 从源码运行
 
@@ -277,7 +285,8 @@ organizer_run_log.json
 
 先看命令行输出，再打开 `rename_log.csv`。常见问题：
 
-- 找不到 WinRAR：安装 WinRAR 或把 WinRAR.exe 加入 PATH。
+- 预览时弹出“未知命令 lb”请升级到 v2.6.2 或更高版本，重启后重新扫描。若仍出现弹窗，请核对“高级路径”中的脚本是否指向更新后的 `file_helper.py`。
+- 找不到 WinRAR 时请安装完整版 WinRAR，或将其安装目录加入 PATH。若提示缺少 `tar.exe`，请检查 Windows 系统组件，或先在待整理目录之外解压，再单独预览解压后的文件夹。
 - 配置文件格式错误：检查缩进和冒号。
 - 模板未知占位符：只使用 README 中列出的占位符。
 - 目标目录已存在：第一版默认跳过，需要人工确认后再处理。
@@ -373,10 +382,10 @@ GUI 左侧新增只读的“执行历史”入口，只显示当前所选 root �
 
 ```powershell
 python -m pip install PyInstaller customtkinter PyYAML certifi
-python tools/build_windows_release.py --output ".\Windows文件整理助手-v2.6.1"
-python tools/check_release_sync.py --release ".\Windows文件整理助手-v2.6.1"
-python tools/verify_windows_upgrade.py --legacy ".\Windows文件整理助手-v2.6.0" --release ".\Windows文件整理助手-v2.6.1"
-python tools/build_windows_release.py --output ".\dist\升级用-v2.6.1" --update-only
+python tools/build_windows_release.py --output ".\Windows文件整理助手-v2.6.2"
+python tools/check_release_sync.py --release ".\Windows文件整理助手-v2.6.2"
+python tools/verify_windows_upgrade.py --legacy ".\Windows文件整理助手-v2.6.0" --release ".\Windows文件整理助手-v2.6.2"
+python tools/build_windows_release.py --output ".\dist\升级用-v2.6.2" --update-only
 ```
 
 完整目录供首次安装。给旧用户分发更新时，请使用 `--update-only` 生成的目录制作升级包，避免旧更新器覆盖活动配置。不要直接打包本机正在使用的程序目录。同步检查只读取外置配套文件，不比较或修改用户配置。升级验证需要本机有可信的旧版发布目录，仅在临时副本中运行旧更新器代码和新版程序，使用自建配置与模拟订单。

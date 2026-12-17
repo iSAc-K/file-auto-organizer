@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import tempfile
 import threading
 import unittest
@@ -62,8 +63,8 @@ class LauncherGuiSmokeTests(unittest.TestCase):
 
     def test_missing_version_file_uses_current_fallback_in_gui(self):
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(launcher_gui.display_version(Path(tmp)), "2.6.1")
-            self.assertIn("v2.6.1", launcher_gui.APP_TITLE)
+            self.assertEqual(launcher_gui.display_version(Path(tmp)), "2.6.2")
+            self.assertIn("v2.6.2", launcher_gui.APP_TITLE)
 
     def setUp(self) -> None:
         self.saved_gui_state = {
@@ -1007,13 +1008,16 @@ class LauncherGuiSmokeTests(unittest.TestCase):
     def test_download_worker_failure_never_calls_tk(self):
         self.open_window()
         self.gui.update_cancel_event = threading.Event()
+        # Reclaim fonts from earlier windows on the Tk thread. During join() this
+        # thread cannot service a Tk destructor triggered by GC in the worker.
+        gc.collect()
 
         with (
             patch("launcher_gui.download_update", return_value=Path("update.zip")),
             patch("launcher_gui.os.access", return_value=True),
             patch.object(launcher_gui.sys, "frozen", True, create=True),
             patch("launcher_gui.Path.is_file", return_value=True),
-            patch("launcher_gui.shutil.copy2"),
+            patch("launcher_gui.shutil.copy2", return_value=Path("updater.exe")),
             patch("launcher_gui.subprocess.Popen", side_effect=OSError("launch failed")),
             patch.object(self.root, "after", side_effect=AssertionError("Tk API from worker")),
         ):
@@ -1025,7 +1029,8 @@ class LauncherGuiSmokeTests(unittest.TestCase):
             worker.join(2.0)
 
         self.assertFalse(worker.is_alive())
-        self.assertFalse(self.gui.ui_event_queue.empty())
+        self.assertEqual(self.gui.ui_event_queue.get_nowait(), ("render_preparing", ("9.9.9",)))
+        self.assertEqual(self.gui.ui_event_queue.get_nowait(), ("download_failed", ("launch failed",)))
 
     def test_old_success_and_failure_check_results_are_ignored(self):
         self.open_window()
